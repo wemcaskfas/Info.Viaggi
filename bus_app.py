@@ -1268,12 +1268,20 @@ async function trenoLive(t){
   const numero=String(t.tripShortName||t.displayName||t.routeShortName||'').match(/\d+/)?.[0];
   if(!numero)return null;
   const corse=await chiedi('/treno',{n:numero});
+  const partenza=Date.parse(t.scheduledStartTime||t.startTime),origine=pulito(t.from?.name),destinazione=pulito(t.to?.name);
+  if(!Number.isFinite(partenza)||!origine)return null;
+  const compatibile=(a,b)=>{const x=pulito(a),y=pulito(b);return !!x&&!!y&&(x===y||(Math.min(x.length,y.length)>=6&&(x.includes(y)||y.includes(x))))};
+  const candidati=[];
   for(const c of corse){
-    const qui=(c.fermate||[]).find(f=>pulito(f.stazione)===pulito(t.from.name));
-    const teorica=qui&&(qui.partenza_teorica||qui.programmata);
-    if(teorica&&Math.abs(teorica-Date.parse(t.scheduledStartTime||t.startTime))<900000)return{c,qui,teorica}
+    const fermate=c.fermate||[];
+    const qui=fermate.find(f=>pulito(f.stazione)===origine)||fermate.find(f=>compatibile(f.stazione,origine));
+    const teorica=qui&&(qui.partenza_teorica||qui.programmata),scarto=teorica?Math.abs(teorica-partenza):Infinity;
+    if(!teorica||scarto>=900000)continue;
+    const trattaCompatibile=fermate.some(f=>compatibile(f.stazione,destinazione));
+    candidati.push({c,qui,teorica,punteggio:scarto+(trattaCompatibile?0:300000)})
   }
-  return null
+  candidati.sort((a,b)=>a.punteggio-b.punteggio);
+  const migliore=candidati[0];return migliore?{c:migliore.c,qui:migliore.qui,teorica:migliore.teorica}:null
 }
 function orarioTreno({c,qui,teorica},t,scheda){
   if(scheda.querySelectorAll('.stato').length!==1)return;
@@ -2081,10 +2089,17 @@ def italo(numero):
 
 trenitalia = cerca_treno
 bloccato_fino = 0
+CACHE_TRENI = {}
+CACHE_TRENI_LOCK = threading.Lock()
 
 
 def cerca_treno(numero):
     global bloccato_fino
+    adesso = time.monotonic()
+    with CACHE_TRENI_LOCK:
+        cache = CACHE_TRENI.get(numero)
+        if cache and adesso < cache[0]:
+            return cache[1]
     corse = []
     if time.time() >= bloccato_fino:
         try:
@@ -2095,7 +2110,15 @@ def cerca_treno(numero):
                 print("ViaggiaTreno rifiuta l'accesso (403): uso gli altri dati, riprovo tra 30 minuti.")
         except Exception as e:
             print("ViaggiaTreno, treno", numero, ":", repr(e))
-    return corse + italo(numero)
+    risultato = corse + italo(numero)
+    durata_cache = 20 if risultato else 8
+    with CACHE_TRENI_LOCK:
+        CACHE_TRENI[numero] = (time.monotonic() + durata_cache, risultato)
+        if len(CACHE_TRENI) > 250:
+            scadute = [n for n, valore in CACHE_TRENI.items() if time.monotonic() >= valore[0]]
+            for n in scadute:
+                CACHE_TRENI.pop(n, None)
+    return risultato
 
 
 TOS = "https://regionetoscana.smartregion.toscana.it/mobility/artifacts/"
@@ -2321,8 +2344,17 @@ class Gestore(BaseHTTPRequestHandler):
         self.send_header("Content-Type", tipo + charset)
         for nome, valore in (headers or {}).items():
             self.send_header(nome, valore)
+        if not any(nome.lower() == "content-length" for nome in (headers or {})):
+            self.send_header("Content-Length", str(len(corpo)))
         self.end_headers()
-        self.wfile.write(corpo)
+        if self.command != "HEAD":
+            self.wfile.write(corpo)
+
+    def do_HEAD(self):
+        percorso = urllib.parse.urlparse(self.path).path
+        if percorso == "/":
+            return self.rispondi(200, "text/html", PAGINA.encode())
+        return self.rispondi(404, "text/plain", b"Non trovato")
 
     def do_GET(self):
         percorso = urllib.parse.urlparse(self.path).path
