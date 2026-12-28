@@ -5,7 +5,7 @@ import json
 import re
 from datetime import datetime
 import os
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 import hashlib
 import shutil
 import tempfile
@@ -714,6 +714,20 @@ function infoDistanza(s){
   return 'a '+km+' km da te · ~'+durata(min)+' a piedi verso '+direzioneVerso(io,[s.lat,s.lon]);
 }
 const km=s=>infoDistanza(s);
+function linkTrainline(daNome,aNome,quando){
+  const d=new Date(quando||Date.now());
+  if(Number.isNaN(+d))d.setTime(Date.now());
+  const p=n=>String(n).padStart(2,'0');
+  const local=d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+'T'+p(d.getHours())+':'+p(d.getMinutes())+':00';
+  const q=new URLSearchParams();
+  q.set('origin',(daNome||'').replace(/,/g,' ').trim());
+  q.set('destination',(aNome||'').replace(/,/g,' ').trim());
+  q.set('outwardDate',local);
+  q.set('outwardDateType','departAfter');
+  q.set('journeySearchType','single');
+  q.append('passengers[]','1990-01-01');
+  return 'https://www.thetrainline.com/book/results?'+q.toString();
+}
 function linkBiglietto(azienda,url){
   const a=(azienda||'').toLowerCase();
   const map=[
@@ -747,10 +761,11 @@ function dataCorta(x){
   return Number.isNaN(+d)?'—':d.toLocaleString(LOCALE,{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'});
 }
 function formattaScarto(min){
-  if(!Number.isFinite(min)||min<=0||Math.abs(min)<1)return{testo:'In orario',classe:'verde',min:0};
+  if(!Number.isFinite(min)||Math.abs(min)<1)return{testo:TX('In orario','On time'),classe:'verde',min:0};
   const m=Math.round(min);
-  if(m>=60)return{testo:'In ritardo +'+durata(m),classe:'ritardoGrave',min:m};
-  return{testo:'In ritardo +'+durata(m),classe:'ritardo',min:m}
+  if(m<0)return{testo:TX('In anticipo ','Early ')+durata(-m),classe:'anticipo',min:m};
+  if(m>=60)return{testo:TX('In ritardo +','Late +')+durata(m),classe:'ritardoGrave',min:m};
+  return{testo:TX('In ritardo +','Late +')+durata(m),classe:'ritardo',min:m}
 }
 function effettivoNonInAnticipo(prog,eff){
   if(!prog||!eff)return eff||prog||null;
@@ -798,7 +813,7 @@ function apriSchedaMezzo(parent,t,contesto={}){
       if(!righe.some(x=>x[1]))el('p','Informazioni aggiuntive non fornite dal servizio.',contenuto);
     }else{
       if(vt&&(vt.fermate||[]).length){
-        el('small',vt.fonte?'Stima da BusOne (orari NAP), non ufficiale':'Fonte: ViaggiaTreno',contenuto);
+        el('small',vt.fonte_italo||vt.compagnia==='Italo'?'Fonte: Italo (live)':(vt.fonte?'Stima da BusOne (orari NAP), non ufficiale':'Fonte: ViaggiaTreno'),contenuto);
         for(const f of vt.fermate){
           const r=el('div','',contenuto,'fermataStorico');
           el('strong',(f.arrivoReale||f.partenzaReale?'✓ ':'○ ')+(f.stazione||'Fermata'),r);
@@ -824,9 +839,14 @@ function apriSchedaMezzo(parent,t,contesto={}){
   infoBtn.onclick=()=>mostraTab('info');storicoBtn.onclick=()=>mostraTab('storico');
   (async()=>{
     try{
-      let g=null;
-      if(t.tripId){const risposta=await chiedi('/api/v6/trip',{tripId:t.tripId});g=risposta.legs?.find(x=>x.mode!=='WALK')||risposta.legs?.[0]||null}
+      const isTrenoGuess=/RAIL|LONG_DISTANCE|SUBURBAN/.test(t.mode||contesto.mode||'');
+      const numeroTreno=isTrenoGuess?String(t.tripShortName||t.displayName||t.routeShortName||contesto.linea||'').match(/\d+/)?.[0]:null;
+      const pTrip=t.tripId?chiedi('/api/v6/trip',{tripId:t.tripId}).catch(()=>null):Promise.resolve(null);
+      const pTreno=numeroTreno?chiedi('/treno',{n:numeroTreno}).catch(()=>null):Promise.resolve(null);
+      const [risposta,corseTreno]=await Promise.all([pTrip,pTreno]);
       if(!overlay.isConnected)return;
+      let g=null;
+      if(risposta)g=risposta.legs?.find(x=>x.mode!=='WALK')||risposta.legs?.[0]||null;
       fermateDati=g?[g.from,...(g.intermediateStops||[]),g.to]:[];
       const stopTargetId=contesto.stopId||t.place?.stopId||t.from?.stopId;
       const stopTargetName=pulito(contesto.fermata||t.place?.name||t.from?.name||'');
@@ -844,28 +864,64 @@ function apriSchedaMezzo(parent,t,contesto={}){
           ||(stopTargetCity.length>=4?fermateDati.find(f=>pulito(f.name).includes(stopTargetCity)):null)
           ||null;
       }
-      // ViaggiaTreno: dati live ufficiali per i treni
       vt=null;vtQui=null;
       const isTreno=/RAIL|LONG_DISTANCE|SUBURBAN/.test(t.mode||contesto.mode||g?.mode||'');
-      if(isTreno){
+      if(isTreno&&corseTreno){
         try{
-          const numero=String(t.tripShortName||t.displayName||t.routeShortName||contesto.linea||'').match(/\d+/)?.[0];
-          if(numero){
-            const corse=await chiedi('/treno',{n:numero});
-            const nomeCerca=pulito(contesto.fermata||t.from?.name||g?.from?.name||'');
-            const nomeDest=pulito(contesto.destinazione||t.to?.name||g?.to?.name||'');
-            const ha=(corsa,n)=>n&&(corsa.fermate||[]).some(f=>pulito(f.stazione)===n||pulito(f.stazione).includes(n)||n.includes(pulito(f.stazione)));
-            vt=corse.find(c=>ha(c,nomeCerca)&&ha(c,nomeDest))
-              ||corse.find(c=>ha(c,nomeCerca))
-              ||corse.find(c=>ha(c,nomeDest))
-              ||null;
-            if(vt&&(vt.fermate||[]).length){
-              if(nomeCerca){
-                vtQui=vt.fermate.find(f=>pulito(f.stazione)===nomeCerca)
-                  ||vt.fermate.find(f=>pulito(f.stazione).includes(nomeCerca)||nomeCerca.includes(pulito(f.stazione)))
-                  ||null;
+          const corse=Array.isArray(corseTreno)?corseTreno:[];
+          const nomeCerca=pulito(contesto.fermata||t.from?.name||g?.from?.name||'');
+          const nomeDest=pulito(contesto.destinazione||t.to?.name||g?.to?.name||'');
+          const token=s=>(s||'').replace(/smaria|santamaria|santa/g,'sm').replace(/novella/g,'nov');
+          const matchNome=(a,b)=>{
+            if(!a||!b)return false;
+            if(a===b)return true;
+            const ta=token(a),tb=token(b);
+            if(ta===tb)return true;
+            const minL=Math.min(ta.length,tb.length);
+            if(minL>=5&&(ta.includes(tb)||tb.includes(ta)))return true;
+            const pezzi=s=>[...s.matchAll(/[a-z]{4,}/g)].map(m=>m[0]);
+            const pa=pezzi(ta),pb=pezzi(tb);
+            return pa.some(x=>pb.some(y=>x===y||(x.length>=5&&y.length>=5&&(x.includes(y)||y.includes(x)))));
+          };
+          const ha=(corsa,n)=>(corsa.fermate||[]).some(f=>matchNome(pulito(f.stazione),n));
+          const rifMs=Number.isFinite(stopPlaceMs)?stopPlaceMs:(Date.parse(t.scheduledStartTime||'')||0);
+          const score=c=>{
+            let s=0;
+            if(ha(c,nomeCerca))s+=50;
+            if(ha(c,nomeDest))s+=30;
+            if(c.fonte_italo||c.compagnia==='Italo')s+=8;
+            if(rifMs&&nomeCerca){
+              for(const f of c.fermate||[]){
+                if(!matchNome(pulito(f.stazione),nomeCerca))continue;
+                const t0=msO(f.partenza_teorica||f.arrivo_teorico||f.programmata);
+                if(t0&&Math.abs(t0-rifMs)<45*60000)s+=25;
               }
             }
+            return s;
+          };
+          const ordinati=[...corse].filter(c=>(c.fermate||[]).length).sort((a,b)=>score(b)-score(a));
+          vt=ordinati[0]||(corse.length===1?corse[0]:null);
+          if(vt&&(vt.fermate||[]).length&&nomeCerca){
+            const cand=(vt.fermate||[]).filter(f=>matchNome(pulito(f.stazione),nomeCerca));
+            if(cand.length>1&&rifMs){
+              cand.sort((a,b)=>{
+                const ta=msO(a.partenza_teorica||a.arrivo_teorico||a.programmata)||0;
+                const tb=msO(b.partenza_teorica||b.arrivo_teorico||b.programmata)||0;
+                return Math.abs(ta-rifMs)-Math.abs(tb-rifMs);
+              });
+            }
+            vtQui=cand[0]||null;
+          }
+          if((!fermateDati||!fermateDati.length)&&vt&&vt.fermate&&vt.fermate.length){
+            fermateDati=vt.fermate.map(f=>({
+              name:f.stazione,
+              scheduledArrival:f.arrivo_teorico?new Date(f.arrivo_teorico).toISOString():null,
+              scheduledDeparture:f.partenza_teorica?new Date(f.partenza_teorica).toISOString():null,
+              arrival:(f.arrivoReale||f.arrivo_stimato)?new Date(f.arrivoReale||f.arrivo_stimato).toISOString():null,
+              departure:(f.partenzaReale||f.partenza_stimata)?new Date(f.partenzaReale||f.partenza_stimata).toISOString():null,
+              track:f.binarioEffettivoPartenzaDescrizione||f.binarioEffettivoArrivoDescrizione||null
+            }));
+            if(vtQui)fermataQui=fermateDati.find(f=>pulito(f.name)===pulito(vtQui.stazione))||fermateDati[0];
           }
         }catch(e){vt=null}
       }
@@ -906,18 +962,16 @@ function apriSchedaMezzo(parent,t,contesto={}){
       const riempiOrario=(el,prog,eff,consentAnticipo=false)=>{
         el.textContent='';
         if(!prog&&!eff){el.textContent='—';return}
+        // Partenze: non anticipare. Arrivi: mostra anticipo reale.
         const eff2=consentAnticipo?(eff||prog):effettivoNonInAnticipo(prog,eff);
         const tProg=prog?Date.parse(prog):NaN,tEff=eff2?Date.parse(eff2):NaN;
         const scarto=(Number.isFinite(tProg)&&Number.isFinite(tEff))?Math.round((tEff-tProg)/60000):0;
-        if(live&&scarto>=1){
+        if(Number.isFinite(tProg)&&Number.isFinite(tEff)&&Math.abs(scarto)>=1){
           const sProg=document.createElement('span');sProg.className='oraProg';sProg.textContent=ora(prog);
           const sFreccia=document.createElement('span');sFreccia.className='oraFreccia';sFreccia.textContent='→';
-          const sEff=document.createElement('span');sEff.className='oraEff ritardo';sEff.textContent=ora(eff2);
-          el.append(sProg,sFreccia,sEff);
-        }else if(live&&consentAnticipo&&scarto<=-1){
-          const sProg=document.createElement('span');sProg.className='oraProg';sProg.textContent=ora(prog);
-          const sFreccia=document.createElement('span');sFreccia.className='oraFreccia';sFreccia.textContent='→';
-          const sEff=document.createElement('span');sEff.className='oraEff anticipo';sEff.textContent=ora(eff2);
+          const sEff=document.createElement('span');
+          sEff.className='oraEff '+(scarto>0?'ritardo':'anticipo');
+          sEff.textContent=ora(eff2);
           el.append(sProg,sFreccia,sEff);
         }else{
           el.textContent=ora(prog||eff2);
@@ -929,10 +983,29 @@ function apriSchedaMezzo(parent,t,contesto={}){
         const fineProg=g?.scheduledEndTime||t.scheduledEndTime;
         const fineReal=g?.endTime||t.endTime;
         // orari arrivo alla fermata corrente (non la destinazione finale)
-        const arrQuiProg=arrProgU||fermataQui?.scheduledArrival||t.place?.scheduledArrival||arrProg;
-        const arrQuiReal=arrRealU||fermataQui?.arrival||t.place?.arrival||arrReal;
-        const partProgX=partProgU||partProg;
-        const partRealX=partRealU||partReal;
+        let arrQuiProg=arrProgU||fermataQui?.scheduledArrival||t.place?.scheduledArrival||arrProg;
+        let arrQuiReal=arrRealU||fermataQui?.arrival||t.place?.arrival||arrReal;
+        let partProgX=partProgU||partProg;
+        let partRealX=partRealU||partReal;
+        if(vtQui){
+          const va=vtQui.arrivo_teorico||vtQui.programmata;
+          const vr=vtQui.arrivoReale||vtQui.arrivo_stimato;
+          const vp=vtQui.partenza_teorica||vtQui.programmata;
+          const vpr=vtQui.partenzaReale||vtQui.partenza_stimata;
+          if(va)arrQuiProg=new Date(va).toISOString();
+          if(vr)arrQuiReal=new Date(vr).toISOString();
+          else if(vt&&Number.isFinite(Number(vt.ritardo))&&va)
+            arrQuiReal=new Date(va+Number(vt.ritardo)*60000).toISOString();
+          if(vp)partProgX=new Date(vp).toISOString();
+          if(vpr){
+            const base=vp||vpr;
+            partRealX=new Date(Math.max(Number(vpr),Number(base))).toISOString();
+          }else if(vt&&Number.isFinite(Number(vt.ritardo))&&vp){
+            const rit=Math.max(0,Number(vt.ritardo));
+            partRealX=new Date(vp+rit*60000).toISOString();
+          }
+        }
+
         const tArrQui=Date.parse(arrQuiReal||arrQuiProg||'');
         const tPartQui=Date.parse(partRealX||partProgX||'');
         const adessoMs=Date.now();
@@ -969,7 +1042,8 @@ function apriSchedaMezzo(parent,t,contesto={}){
       }
       // Posizione attuale: stima lungo il percorso + reverse geocode (strada)
       (async function aggiornaPosizione(){
-        const setPos=(titolo,dett)=>{posNome.textContent=titolo;posDett.textContent=dett||'';};
+        let velocitaKmh=null;
+        const setPos=(titolo,dett)=>{posNome.textContent=titolo;const extra=(velocitaKmh&&velocitaKmh>15&&velocitaKmh<400)?(' · ~'+velocitaKmh+' km/h'):'';posDett.textContent=(dett||'')+extra;};
         const coordDi=f=>{
           if(!f)return null;
           const lat=f.lat??f.stop?.lat??f.latitude;
@@ -1012,6 +1086,11 @@ function apriSchedaMezzo(parent,t,contesto={}){
             lat=cUlt[0]+(cProx[0]-cUlt[0])*frac;
             lon=cUlt[1]+(cProx[1]-cUlt[1])*frac;
             hint='tra '+ (fermateDati[iUlt].name||'')+' e '+(fermateDati[iProx].name||'');
+            if(t0!=null&&t1!=null&&t1>t0){
+              const metri=map.distance(cUlt,cProx);
+              const ore=(t1-t0)/3600000;
+              if(ore>0.02&&metri>500)velocitaKmh=Math.round(metri/1000/ore);
+            }
           }else if(cProx&&iUlt<0){
             lat=cProx[0];lon=cProx[1];hint=(fermo?'in stazione a ':'vicino a ')+(fermateDati[iProx].name||'partenza');
           }else if(cUlt){
@@ -1111,9 +1190,15 @@ function apriSchedaMezzo(parent,t,contesto={}){
         &&Number.isFinite(tPartMs)&&tPartMs>=adesso-60000&&tPartMs<=adesso+20*60000;
       // scarto sull'ARRIVO alla fermata (prioritario se deve ancora arrivare)
       const scartoArrivoQui=(()=>{
+        if(vtQui){
+          const ap=vtQui.arrivo_teorico||vtQui.programmata;
+          const ar=vtQui.arrivoReale||vtQui.arrivo_stimato;
+          if(ap&&ar)return Math.round((ar-ap)/60000);
+          if(Number.isFinite(Number(vt.ritardo)))return Number(vt.ritardo);
+        }
         const ap=fermataQui?.scheduledArrival||t.place?.scheduledArrival||arrProg;
         const ar=fermataQui?.arrival||t.place?.arrival||arrReal;
-        if(ap&&ar&&live)return Math.round((Date.parse(ar)-Date.parse(ap))/60000);
+        if(ap&&ar&&(live||ar!==ap))return Math.round((Date.parse(ar)-Date.parse(ap))/60000);
         if(scartoMin!==null&&Number.isFinite(scartoMin))return scartoMin;
         return null;
       })();
@@ -1125,10 +1210,11 @@ function apriSchedaMezzo(parent,t,contesto={}){
         testo='In Partenza'+(rit>0?' · ritardo +'+durata(rit):'');colore=rit>0?'ritardo':'verde'
       }
       else if(inFermataOra&&!ancoraInArrivo){
-        testo='In Partenza ('+ora(tPartMs)+')';
-        const infoPart=scartoMin!==null&&Number.isFinite(scartoMin)?formattaScarto(scartoMin):null;
-        colore=infoPart&&infoPart.min!==0?infoPart.classe:'ritardo';
-        if(infoPart&&infoPart.min!==0)testo='In Partenza · '+infoPart.testo;
+        const scartoPart=scartoMin!==null&&Number.isFinite(scartoMin)?Math.max(0,scartoMin):null;
+        const infoPart=scartoPart!==null?formattaScarto(scartoPart):null;
+        testo=TX('In Partenza','Departing')+' ('+ora(tPartMs)+')';
+        colore=infoPart&&infoPart.min>0?infoPart.classe:'verde';
+        if(infoPart&&infoPart.min>0)testo=TX('In Partenza','Departing')+' · '+infoPart.testo;
       }
       else if(ancoraInArrivo||(contesto.daFermata&&!inFermataOra)){
         // deve ancora arrivare: stato su arrivo (ritardo / orario / anticipo)
@@ -1142,7 +1228,8 @@ function apriSchedaMezzo(parent,t,contesto={}){
       else if(vt&&!vt.fonte&&!vt.oraUltimoRilevamento){testo='Non partito';colore='rossoScuro'}
       else if(live){testo='In orario';colore='verde'}
       stato.textContent=testo;if(colore)stato.classList.add(colore);
-      if(vt?.oraUltimoRilevamento)fonte.textContent='Fonte: ViaggiaTreno · ultimo rilevamento alle '+ora(vt.oraUltimoRilevamento)+(vt.stazioneUltimoRilevamento?' a '+vt.stazioneUltimoRilevamento:'');
+      if(vt?.fonte_italo||vt?.compagnia==='Italo')fonte.textContent='Fonte: Italo · '+(vt.oraUltimoRilevamento?'ultimo aggiornamento '+ora(vt.oraUltimoRilevamento):(Number.isFinite(Number(vt.ritardo))?'ritardo '+vt.ritardo+' min':'orari live'));
+      else if(vt?.oraUltimoRilevamento)fonte.textContent='Fonte: ViaggiaTreno · ultimo rilevamento alle '+ora(vt.oraUltimoRilevamento)+(vt.stazioneUltimoRilevamento?' a '+vt.stazioneUltimoRilevamento:'');
       else if(vt?.fonte)fonte.textContent='Stima da BusOne (orari NAP), non ufficiale';
       else if(g?.realTime)fonte.textContent='Fonte: Transitous · rilevazioni in tempo reale';
       else fonte.textContent='Fonte: Transitous · orari programmati, rilevazioni live non disponibili';
@@ -1881,6 +1968,14 @@ $('viaggio').onsubmit=async ev=>{
         const chips=el('div','',tr,'chips');chips.append(...tr.querySelectorAll(':scope>button'));tr.insertBefore(chips,lista)
       }
       for(const [az,url] of aziende)biglietto(sc,az,url)
+      ;(function(){
+        const partNome=partenza, arrNome=a.scelta?nome(a.scelta):a.value;
+        const quandoIso=primoStart||g.startTime;
+        const href=linkTrainline(partNome,arrNome,quandoIso);
+        const aBuy=el('a',TX('🛒 Acquista viaggio','🛒 Buy journey'),sc,'compra');
+        aBuy.href=href;aBuy.target='_blank';aBuy.rel='noopener';
+        aBuy.title=TX('Apre Trainline con questo percorso','Opens Trainline with this journey');
+      })();
     }
     const punti=[da.scelta?[da.scelta.lat,da.scelta.lon]:io,[a.scelta.lat,a.scelta.lon]];
     punti.forEach(p=>L.marker(p).addTo(segni));map.flyToBounds(punti,{padding:[50,50]})
@@ -1993,6 +2088,8 @@ Cambio, attesa fino alle|Change, wait until|Transbordo, espera hasta|Corresponda
 (conviene rispetto ad aspettare, tempo stimato)|(quicker than waiting, estimate)|(más rápido que esperar, estimación)|(plus rapide que d’attendre, estimation)
 Biglietto da|Ticket from|Billete desde|Billet à partir de
 Biglietti|Tickets|Billetes|Billets
+🛒 Acquista viaggio|🛒 Buy journey|🛒 Comprar viaje|🛒 Acheter le trajet
+Apre Trainline con questo percorso|Opens Trainline with this journey|Abre Trainline con este viaje|Ouvre Trainline avec ce trajet
 Promemoria partenza|Remind me|Recordatorio|Rappel de départ
 direzione|towards|hacia|direction
  km da te| km away| km de ti| km de vous
@@ -2204,11 +2301,11 @@ new MutationObserver(()=>{
 VT = "http://www.viaggiatreno.it/infomobilita/resteasy/viaggiatreno/"
 
 
-def scarica(url):
+def scarica(url, timeout=5):
     richiesta = urllib.request.Request(url, headers={"User-Agent": f"Mozilla/5.0 (compatible; BusVicino/0.1; {CONTATTO})"})
     for tentativo in (1, 2):
         try:
-            with urllib.request.urlopen(richiesta, timeout=8) as r:
+            with urllib.request.urlopen(richiesta, timeout=timeout) as r:
                 return r.read().decode("utf-8")
         except urllib.error.HTTPError:
             raise
@@ -2218,21 +2315,43 @@ def scarica(url):
 
 
 def cerca_treno(numero):
+    """ViaggiaTreno: autocomplete + andamento in parallelo (max 4)."""
     corse, errore = [], None
-    for riga in scarica(VT + "cercaNumeroTrenoTrenoAutocomplete/" + numero).splitlines():
+    try:
+        righe = scarica(VT + "cercaNumeroTrenoTrenoAutocomplete/" + numero, timeout=4).splitlines()
+    except Exception:
+        raise
+    jobs = []
+    for riga in righe:
         try:
             num, stazione, orario = riga.split("|")[1].split("-")
-            testo = scarica(f"{VT}andamentoTreno/{stazione}/{num}/{orario}")
-            if testo:
-                corse.append(json.loads(testo))
+            jobs.append((stazione, num, orario))
         except (IndexError, ValueError):
             continue
+    jobs = jobs[:4]
+    if not jobs:
+        return []
+    def uno(job):
+        stazione, num, orario = job
+        try:
+            testo = scarica(f"{VT}andamentoTreno/{stazione}/{num}/{orario}", timeout=5)
+            return json.loads(testo) if testo else None
         except urllib.error.HTTPError as e:
             if e.code == 403:
                 raise
-            errore = e
+            return e
         except OSError as e:
-            errore = e
+            return e
+        except Exception:
+            return None
+    with ThreadPoolExecutor(max_workers=min(4, len(jobs))) as pool:
+        for r in pool.map(uno, jobs):
+            if isinstance(r, urllib.error.HTTPError) and r.code == 403:
+                raise r
+            if isinstance(r, Exception):
+                errore = r
+            elif r:
+                corse.append(r)
     if errore and not corse:
         raise errore
     return corse
@@ -2302,22 +2421,53 @@ def png_icon(size=180):
             + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 def italo(numero):
-    """Italo live data, converted to the same shape as ViaggiaTreno."""
+    """Italo live data, converted to the same shape as ViaggiaTreno (fermate complete + ritardo)."""
     from datetime import datetime
     url = "https://italoinviaggio.italotreno.com/api/RicercaTrenoService?TrainNumber=" + numero
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=12) as r:
-            t = json.load(r)["TrainSchedule"]
-        stops = [t.get("StazionePartenza")] + (t.get("StazioniFerme") or []) + (t.get("StazioniNonFerme") or [])
-        delay = (t.get("Distruption") or {}).get("DelayAmount") or 0
-    except Exception:
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0 (compatible; Info.Viaggi/1.0)",
+            "Accept": "application/json",
+            "Referer": "https://italoinviaggio.italotreno.com/it/",
+        })
+        with urllib.request.urlopen(req, timeout=6) as r:
+            payload = json.load(r)
+        t = payload.get("TrainSchedule") or payload
+        if not t:
+            return []
+        partenza = t.get("StazionePartenza")
+        ferme = t.get("StazioniFerme") or []
+        non_ferme = t.get("StazioniNonFerme") or []
+        destinazione = t.get("StazioneArrivo") or t.get("DestinationStation")
+        stops = []
+        for s in ([partenza] + list(ferme) + list(non_ferme) + ([destinazione] if destinazione else [])):
+            if s:
+                stops.append(s)
+        delay = 0
+        for key in ("Distruption", "Disruption", "disruption"):
+            d = t.get(key) or {}
+            if isinstance(d, dict) and d.get("DelayAmount") is not None:
+                try:
+                    delay = int(d.get("DelayAmount") or 0)
+                except (TypeError, ValueError):
+                    delay = 0
+                break
+        if not delay:
+            try:
+                delay = int(t.get("DelayAmount") or t.get("Ritardo") or 0)
+            except (TypeError, ValueError):
+                delay = 0
+    except Exception as e:
+        print("Italo API", numero, ":", repr(e))
         return []
 
     def ms(hhmm):
+        if not hhmm:
+            return None
         try:
-            h, m = map(int, hhmm.split(":"))
-        except (AttributeError, ValueError):
+            parti = str(hhmm).strip().split(":")
+            h, m = int(parti[0]), int(parti[1])
+        except (AttributeError, ValueError, IndexError):
             return None
         now = datetime.now()
         v = now.replace(hour=h, minute=m, second=0, microsecond=0).timestamp()
@@ -2327,29 +2477,84 @@ def italo(numero):
             v += 86400
         return int(v * 1000)
 
-    fermate, seen, last = [], set(), None
-    passed = len(t.get("StazioniFerme") or []) + 1
-    for i, f in enumerate(stops):
-        if not f or f.get("LocationDescription") in seen:
-            continue
-        seen.add(f.get("LocationDescription"))
-        arr, dep = ms(f.get("EstimatedArrivalTime")), ms(f.get("EstimatedDepartureTime"))
-        x = {"stazione": f.get("LocationDescription"), "arrivo_teorico": arr, "partenza_teorica": dep,
-             "programmata": dep or arr, "binarioEffettivoArrivoDescrizione": f.get("ActualArrivalPlatform")}
-        if i < passed:
-            a, d = ms(f.get("ActualArrivalTime")), ms(f.get("ActualDepartureTime"))
-            if d and d <= datetime.now().timestamp() * 1000:
-                x["arrivoReale"], x["partenzaReale"] = a, d
-                last = (d, x["stazione"])
-        fermate.append(x)
-    return [{"fermate": fermate, "ritardo": delay, "oraUltimoRilevamento": last and last[0],
-             "stazioneUltimoRilevamento": last and last[1]}]
+    def pick(f, *keys):
+        for k in keys:
+            if f.get(k) not in (None, ""):
+                return f.get(k)
+        return None
 
+    fermate, seen, last = [], set(), None
+    passed = len(ferme) + (1 if partenza else 0)
+    for i, f in enumerate(stops):
+        nome = pick(f, "LocationDescription", "StationName", "Name", "Descrizione")
+        if not nome:
+            continue
+        chiave = nome.strip().upper()
+        if chiave in seen:
+            continue
+        seen.add(chiave)
+        arr_teo = ms(pick(f, "ScheduledArrivalTime", "ArrivalTime", "OraArrivo"))
+        dep_teo = ms(pick(f, "ScheduledDepartureTime", "DepartureTime", "OraPartenza"))
+        arr_est = ms(pick(f, "EstimatedArrivalTime", "EstimatedArrival"))
+        dep_est = ms(pick(f, "EstimatedDepartureTime", "EstimatedDeparture"))
+        arr_act = ms(pick(f, "ActualArrivalTime", "ActualArrival"))
+        dep_act = ms(pick(f, "ActualDepartureTime", "ActualDeparture"))
+        if arr_teo is None:
+            arr_teo = arr_est
+        if dep_teo is None:
+            dep_teo = dep_est
+        binario = pick(f, "ActualArrivalPlatform", "ActualDeparturePlatform",
+                       "ArrivalPlatform", "DeparturePlatform", "Platform", "Binario")
+        x = {
+            "stazione": nome,
+            "arrivo_teorico": arr_teo,
+            "partenza_teorica": dep_teo,
+            "programmata": dep_teo or arr_teo,
+            "arrivo_stimato": arr_est,
+            "partenza_stimata": dep_est,
+            "binarioEffettivoArrivoDescrizione": binario,
+            "binarioEffettivoPartenzaDescrizione": binario,
+            "binarioProgrammatoPartenzaDescrizione": pick(f, "ScheduledDeparturePlatform", "ScheduledArrivalPlatform"),
+        }
+        adesso_ms = datetime.now().timestamp() * 1000
+        if arr_act:
+            x["arrivoReale"] = arr_act
+        if dep_act and dep_act <= adesso_ms + 60000:
+            x["partenzaReale"] = dep_act
+            last = (dep_act, nome)
+        elif arr_act and arr_act <= adesso_ms and not dep_act:
+            last = (arr_act, nome)
+        if i < passed and not x.get("arrivoReale") and arr_est and arr_est <= adesso_ms:
+            x["arrivoReale"] = arr_est
+        fermate.append(x)
+
+    if not fermate:
+        return []
+    if not delay:
+        for f in reversed(fermate):
+            for reale, teorico in (
+                (f.get("partenzaReale"), f.get("partenza_teorica")),
+                (f.get("arrivoReale"), f.get("arrivo_teorico")),
+            ):
+                if reale and teorico:
+                    delay = round((reale - teorico) / 60000)
+                    break
+            if delay:
+                break
+    return [{
+        "fermate": fermate,
+        "ritardo": delay,
+        "oraUltimoRilevamento": last and last[0],
+        "stazioneUltimoRilevamento": last and last[1],
+        "compagnia": "Italo",
+        "fonte_italo": True,
+    }]
 
 trenitalia = cerca_treno
 bloccato_fino = 0
 CACHE_TRENI = {}
 CACHE_TRENI_LOCK = threading.Lock()
+POOL_TRENI = ThreadPoolExecutor(max_workers=6)
 
 
 def cerca_treno(numero):
@@ -2359,22 +2564,61 @@ def cerca_treno(numero):
         cache = CACHE_TRENI.get(numero)
         if cache and adesso < cache[0]:
             return cache[1]
-    corse = []
-    if time.time() >= bloccato_fino:
+    def _vt():
+        if time.time() < bloccato_fino:
+            return []
         try:
-            corse = trenitalia(numero)
+            return trenitalia(numero)
         except urllib.error.HTTPError as e:
             if e.code == 403:
-                bloccato_fino = time.time() + 180
+                globals()['bloccato_fino'] = time.time() + 180
                 print("ViaggiaTreno rifiuta l'accesso (403): uso gli altri dati, riprovo tra 3 minuti.")
+            else:
+                print("ViaggiaTreno, treno", numero, ":", repr(e))
+            return []
         except Exception as e:
             print("ViaggiaTreno, treno", numero, ":", repr(e))
-    risultato = corse + italo(numero)
+            return []
+    def _italo():
+        try:
+            return italo(numero)
+        except Exception as e:
+            print("Italo, treno", numero, ":", repr(e))
+            return []
+    def _busone():
+        try:
+            return treno_busone(numero)
+        except Exception as e:
+            print("BusOne, treno", numero, ":", repr(e))
+            return []
+    fut_vt = POOL_TRENI.submit(_vt)
+    fut_it = POOL_TRENI.submit(_italo)
+    fut_bo = POOL_TRENI.submit(_busone)
+    risultato, visti = [], set()
+    def aggiungi(lista):
+        for c in lista or []:
+            chiave = (len(c.get('fermate') or []), (c.get('fermate') or [{}])[0].get('stazione'), c.get('fonte'), c.get('fonte_italo'))
+            if chiave in visti:
+                continue
+            visti.add(chiave)
+            risultato.append(c)
+    done, _pending = wait([fut_vt, fut_it, fut_bo], timeout=7, return_when=FIRST_COMPLETED)
+    for f in done:
+        try:
+            aggiungi(f.result())
+        except Exception:
+            pass
     if not risultato:
-        risultato = treno_busone(numero)
+        wait([fut_vt, fut_it, fut_bo], timeout=5)
+    for f in (fut_vt, fut_it, fut_bo):
+        if f.done():
+            try:
+                aggiungi(f.result())
+            except Exception:
+                pass
     durata_cache = 25 if risultato else 8
     if not risultato and cache and adesso - cache[0] < 300:
-        risultato = cache[1]  # ultimo dato buono, al massimo di 5 minuti fa
+        risultato = cache[1]
     with CACHE_TRENI_LOCK:
         CACHE_TRENI[numero] = (time.monotonic() + durata_cache, risultato)
         if len(CACHE_TRENI) > 250:
@@ -2382,6 +2626,7 @@ def cerca_treno(numero):
             for n in scadute:
                 CACHE_TRENI.pop(n, None)
     return risultato
+
 
 
 TOS = "https://regionetoscana.smartregion.toscana.it/mobility/artifacts/"
@@ -2925,7 +3170,7 @@ def converti_corsa(orari, update):
             "ritardo": round((stima - teorico) / 60000) if stima and teorico else 0}
 
 
-POOL_TRENI = ThreadPoolExecutor(max_workers=4)
+# POOL_TRENI definito vicino alla cache treni
 
 
 def treni_insieme(numeri):
