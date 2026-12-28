@@ -101,6 +101,7 @@ select,#quando{font:inherit;padding:10px;border:0;border-radius:12px;background:
 .riga em{text-align:right;font-size:20px}.riga em small{display:block;font-size:12px;font-weight:400}
 .riga em.inPartenza{color:#14233b;background:#ffd21f;padding:3px 8px;border-radius:8px}
 .riga em.inArrivo{color:#14233b;background:#ffc45b;padding:3px 8px;border-radius:8px}
+.riga em.inRitardo{color:#fff;background:#b3261e;padding:3px 8px;border-radius:8px}
 .riga em.datiStimati{color:#14233b;background:#ffd21f;padding:3px 8px;border-radius:8px}
 .infoDatiLive{display:inline-flex;align-items:center;justify-content:center;min-width:20px;width:20px;height:20px;margin:0 0 0 5px;padding:0;border:0;border-radius:50%;background:#e8eef5;color:#14233b;font-size:12px;font-weight:800;vertical-align:middle}
 .infoDatiLive[hidden]{display:none}
@@ -1164,39 +1165,41 @@ function partenzaEff(c){
   const base=Number.isFinite(v)?(Number.isFinite(sch)?Math.max(v,sch):v):Date.parse(c.place?.arrival||c.place?.scheduledArrival||'');
   return base
 }
-async function aggiornaStatoArrivoVicino(em,c,stazione){
-  if(!c.realTime||!em.isConnected)return;
+const FINESTRA_ARRIVO=20; // minuti: "In Arrivo" solo se l'arrivo reale cade entro questo tempo
+// x: orari programmati (progArr, progPart) e reali/previsti (etaArr, etaPart) alla fermata, in millisecondi
+function statoTreno(x,soloArrivi,adesso=Date.now()){
+  const parte=soloArrivi?x.etaArr:(x.etaPart||x.etaArr),arriva=x.etaArr||x.etaPart,prog=x.etaArr?x.progArr:x.progPart;
+  const rit=Number.isFinite(arriva-prog)?Math.round((arriva-prog)/60000):0;
+  const m=Math.round((parte-adesso)/60000),fino=(arriva-adesso)/60000;
+  let testo,classe='';
+  if(parte<adesso-180000)testo=TX('Già passato');
+  else if(!soloArrivi&&parte<=adesso+120000&&(!x.etaArr||x.etaArr<=adesso+60000)){testo=TX('In Partenza');classe='inPartenza'}
+  else if(fino>=-1&&fino<=FINESTRA_ARRIVO){testo=TX('In Arrivo');classe='inArrivo'}
+  else if(rit>=1){testo=TX('In ritardo','Late')+' +'+durata(rit);classe='inRitardo'}
+  else testo=m<1?'ora':m<=90?TX('tra ','in ')+durata(m):ora(parte);
+  return{testo,classe,quando:parte,oraTesto:classe==='inArrivo'?TX('arrivo ','arrival ')+ora(arriva):ora(parte)}
+}
+// Orari reali della fermata selezionata presi da ViaggiaTreno (o BusOne); null se non c'è tracking
+async function orariRealiFermata(c,stazione,x){
   const numero=String(c.tripShortName||c.displayName||c.routeShortName||'').match(/\d+/)?.[0];
-  if(!numero)return;
-  try{
-    const corse=await chiedi('/treno',{n:numero});
-    const destinazione=pulito(stazione.name),riferimento=Date.parse(c.place?.scheduledArrival||c.place?.scheduledDeparture||c.place?.arrival||c.place?.departure||'');
-    if(!destinazione||!Number.isFinite(riferimento))return;
-    const stessaStazione=(a,b)=>{const x=pulito(a),y=pulito(b);return !!x&&!!y&&(x===y||(Math.min(x.length,y.length)>=6&&(x.includes(y)||y.includes(x))))};
-    const compatibile=x=>stessaStazione(x,stazione.name);
-    let migliore=null;
-    for(const corsa of corse){
-      const fermate=corsa.fermate||[];
-      for(let i=0;i<fermate.length;i++){
-        const f=fermate[i];if(!compatibile(f.stazione))continue;
-        const arrProg=f.arrivo_teorico||f.programmata,partProg=f.partenza_teorica||f.programmata;
-        const scartoTempo=Math.min(...[arrProg,partProg].filter(Number.isFinite).map(x=>Math.abs(x-riferimento)));
-        if(!Number.isFinite(scartoTempo)||scartoTempo>15*60000)continue;
-        const ritardo=Number(corsa.ritardo)||0,oraArrivo=f.arrivoReale||(arrProg?arrProg+Math.max(0,ritardo)*60000:null);
-        if(ritardo<1||!oraArrivo||oraArrivo<=Date.now()+60000||oraArrivo>Date.now()+60*60000)continue;
-        if(f.arrivoReale||f.partenzaReale)continue;
-        if(corsa.oraUltimoRilevamento&&Date.now()-corsa.oraUltimoRilevamento>20*60000)continue;
-        const indiceUltimo=corsa.stazioneUltimoRilevamento?fermate.findIndex(x=>stessaStazione(x.stazione,corsa.stazioneUltimoRilevamento)):-1;
-        if(indiceUltimo>=i)continue;
-        const punteggio=scartoTempo-(indiceUltimo>=0?1000:0);
-        if(!migliore||punteggio<migliore.punteggio)migliore={punteggio,ritardo};
-      }
-    }
-    if(migliore&&em.isConnected){
-      em.textContent=TX('In Arrivo');em.classList.remove('inPartenza');em.classList.add('inArrivo');
-      em.title='Treno in ritardo: sta raggiungendo la stazione selezionata.'
-    }
-  }catch(e){}
+  const riferimento=x.progArr||x.progPart;
+  if(!numero||!riferimento)return null;
+  const corse=await chiedi('/treno',{n:numero});
+  const qui=pulito(stazione.name);
+  for(const corsa of corse){
+    const f=(corsa.fermate||[]).find(f=>{
+      const n=pulito(f.stazione),t=msO(f.arrivo_teorico||f.partenza_teorica||f.programmata);
+      return n&&(n===qui||(Math.min(n.length,qui.length)>=6&&(n.includes(qui)||qui.includes(n))))&&Math.abs(t-riferimento)<=15*60000
+    });
+    if(!f)continue;
+    const rit=Number(corsa.ritardo)||0;
+    if(!(corsa.oraUltimoRilevamento||corsa.fonte||f.arrivoReale||rit))return null;
+    const pa=msO(f.arrivo_teorico),pp=msO(f.partenza_teorica);
+    const etaArr=msO(f.arrivoReale)||msO(f.arrivo_stimato)||(pa?pa+rit*60000:null);
+    const etaPart=msO(f.partenzaReale)||msO(f.partenza_stimata)||(pp?Math.max(pp,pp+rit*60000,etaArr||0):null);
+    return{progArr:pa,progPart:pp,etaArr,etaPart}
+  }
+  return null
 }
 function apri(s){
   fermata=s;salvaRicerca({id:'f:'+s.id,tipo:'fermata',nome:nome(s),stop:{id:s.id,name:s.name,lat:s.lat,lon:s.lon,areas:s.areas||[]}});
@@ -1275,6 +1278,7 @@ function apri(s){
         el('p','Ultimi 10 mezzi di '+giornoStr,out,'reale');
       }
       if(!corse.length)el('p',$('soloLive').checked?'Nessun mezzo confermato in diretta. Togli la spunta per vedere gli orari.':'Nessun passaggio trovato.');
+      const righeTreni=[],attese=[];
       for(const c of corse){
         if(c.agencyName)aziende.set(c.agencyName,c.agencyUrl);
         const [icona,tipo,classe]=mezzo(c.mode);
@@ -1296,17 +1300,39 @@ function apri(s){
         const ritardoItaloTesto=ritardoItalo>0?'In ritardo +'+durata(ritardoItalo):'';
         const etichettaTempo=c.cancelled||c.place?.cancelled?'Soppresso':inArrivoItalo?'In Arrivo':c.italoBoard&&ritardoItalo>0?ritardoItaloTesto:inPartenza?'In Partenza':passato?'Già passato':min<1?'ora':min<=90?'tra '+durata(min):ora(tPart);
         const em=el('em',etichettaTempo,r,inArrivoItalo?'inArrivo':inPartenza?'inPartenza':'');
-        if(classe==='treno'&&!c.italoBoard&&c.realTime&&!passato&&Number.isFinite(tPart)&&tPart>=adesso-3*60000&&tPart<=adesso+90*60000)
-          aggiornaStatoArrivoVicino(em,c,s);
         const via=Date.parse(c.tripFrom?.departure||c.tripFrom?.scheduledDeparture);
         const oraMostrata=Number.isFinite(tPart)?tPart:tArr;
         const soloStima=!c.realTime&&!c.italoBoard;
         if(soloStima)em.classList.add('datiStimati');
         el('small',soloStima?TX('Dati Stimati, orario ','Estimated data, schedule ')+ora(oraMostrata):via>Date.now()?'NON PARTITO':c.realTime?'in diretta, '+ora(oraMostrata):'orario '+ora(oraMostrata),em);
         if(soloStima)aggiungiInfoDatiStimati(em);
+        if(classe==='treno'&&!(c.cancelled||c.place?.cancelled)){
+          const ms=v=>Date.parse(v||'')||null;
+          let x={progArr:ms(c.place?.scheduledArrival),progPart:ms(c.place?.scheduledDeparture),etaArr:ms(c.place?.arrival||c.place?.scheduledArrival),etaPart:ms(c.place?.departure||c.place?.scheduledDeparture)};
+          if(c.italoBoard&&!arrivo){
+            const prevista=ms(c.italoArrivoPrevisto);
+            x.etaArr=prevista;x.progArr=prevista?prevista-(Number(c.italoArrivoRitardo)||0)*60000:null
+          }
+          const disegnaStato=(dati,live)=>{
+            const st=statoTreno(dati,arrivo);
+            r.dataset.quando=st.quando||'';
+            em.textContent=st.testo;em.className=st.classe||(live?'':'datiStimati');
+            el('small',live?'in diretta, '+st.oraTesto:TX('Dati Stimati, orario ','Estimated data, schedule ')+st.oraTesto,em);
+            if(!live)aggiungiInfoDatiStimati(em)
+          };
+          disegnaStato(x,c.realTime);
+          righeTreni.push(r);
+          const t=x.progArr||x.progPart;
+          if(!c.italoBoard&&t>adesso-6*3600000&&t<adesso+90*60000)
+            attese.push(orariRealiFermata(c,s,x).then(v=>{if(v&&em.isConnected)disegnaStato(v,true)}).catch(()=>{}));
+        }else r.dataset.quando=oraMostrata;
         const apriDettaglio=()=>apriSchedaMezzo(r,c,{fermata:s.name,stopId:s.id,daFermata:true,orario:oraMostrata,destinazione:c.headsign,linea:c.displayName||c.routeShortName,mode:c.mode,cancellato:c.cancelled||c.place.cancelled});
         r.onclick=apriDettaglio;r.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();apriDettaglio()}}
       }
+      const fineRighe=el('span','',out);
+      const riordina=()=>{if(mia!==vista||!fineRighe.isConnected)return;
+        [...out.querySelectorAll(':scope>.riga')].sort((a,b)=>a.dataset.quando-b.dataset.quando).forEach(r=>out.insertBefore(r,fineRighe))};
+      riordina();Promise.all(attese).then(riordina);
       for(const [az,url] of aziende)biglietto(out,az,url)
     }catch(e){if(mia===vista)errore(e)}
   };
