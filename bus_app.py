@@ -5,6 +5,9 @@ import json
 import re
 from datetime import datetime
 import os
+import hashlib
+import shutil
+import tempfile
 import zipfile
 import threading
 import time
@@ -776,19 +779,9 @@ function apriSchedaMezzo(parent,t,contesto={}){
       if(vt&&(vt.fermate||[]).length){
         el('small',vt.fonte?'Stima da BusOne (orari NAP), non ufficiale':'Fonte: ViaggiaTreno',contenuto);
         for(const f of vt.fermate){
-          const nomeF=f.stazione||'Fermata';
           const r=el('div','',contenuto,'fermataStorico');
-          const fatto=!!(f.arrivoReale||f.partenzaReale||f.effettiva);
-          const testa=el('div','',r,'fermataStoricoTesta');
-          el('strong',(fatto?'✓ ':'○ ')+nomeF,testa);
-          aggiungiBadge(testa,scartoFermata(f,vt.ritardo||0,!!vt.oraUltimoRilevamento));
-          const a=voce('Arrivo',f.arrivo_teorico||f.programmata,f.arrivoReale,!!f.arrivoReale);
-          const p=voce('Partenza',f.partenza_teorica||f.programmata,f.partenzaReale,!!f.partenzaReale);
-          if((a+p).includes('ritardo'))r.classList.add('ritardo');
-          else if((a+p).includes('anticipo'))r.classList.add('anticipo');
-          else if(fatto&&(a||p))r.classList.add('inOrario');
-          if(a)el('div',a,r,a.includes('ritardo')?'tardi':a.includes('anticipo')?'presto':'');
-          if(p)el('div',p,r,p.includes('ritardo')?'tardi':p.includes('anticipo')?'presto':'');
+          el('strong',(f.arrivoReale||f.partenzaReale?'✓ ':'○ ')+(f.stazione||'Fermata'),r);
+          orariFermata(r,f,vt.ritardo,!!vt.oraUltimoRilevamento);
           const bin=f.binarioEffettivoPartenzaDescrizione||f.binarioEffettivoArrivoDescrizione||f.binarioProgrammatoPartenzaDescrizione;
           if(bin)el('div','Binario: '+bin,r);
         }
@@ -798,19 +791,10 @@ function apriSchedaMezzo(parent,t,contesto={}){
       if(!fermateDati.length){el('p','Lo storico completo non è disponibile per questa corsa. (nessuna fermata intermedia dal servizio)',contenuto);return}
       el('small','Fonte: Transitous',contenuto);
       for(const f of fermateDati){
-        const nomeF=f.name||f.stop?.name||'Fermata';const r=el('div','',contenuto,'fermataStorico');
+        const r=el('div','',contenuto,'fermataStorico'),x=daTransitous(f,t.realTime);
         const passato=Date.parse(f.departure||f.arrival||f.scheduledDeparture||f.scheduledArrival)<Date.now();
-        const testa=el('div','',r,'fermataStoricoTesta');
-        el('strong',(passato?'✓ ':'○ ')+nomeF,testa);
-        const m=scartoFermata({...f,arrivoReale:f.arrival,partenzaReale:f.departure},0);
-        aggiungiBadge(testa,m);
-        const a=voce('Arrivo',f.scheduledArrival?Date.parse(f.scheduledArrival):null,f.arrival?Date.parse(f.arrival):null,!!f.arrival);
-        const p=voce('Partenza',f.scheduledDeparture?Date.parse(f.scheduledDeparture):null,f.departure?Date.parse(f.departure):null,!!f.departure);
-        if(a.includes('ritardo')||p.includes('ritardo'))r.classList.add('ritardo');
-        else if(a.includes('anticipo')||p.includes('anticipo'))r.classList.add('anticipo');
-        else if(passato&&(a||p))r.classList.add('inOrario');
-        if(a)el('div',a,r,a.includes('ritardo')?'tardi':a.includes('anticipo')?'presto':'');
-        if(p)el('div',p,r,p.includes('ritardo')?'tardi':p.includes('anticipo')?'presto':'');
+        el('strong',(passato?'✓ ':'○ ')+x.stazione,r);
+        orariFermata(r,x,0,false);
         if(f.track)el('div','Fermata/binario: '+f.track,r);
       }
     }
@@ -1407,6 +1391,28 @@ function frase(tipo,scarto,prossima,finale){
   if(prossima&&prossima[0]!==finale[0])testo+=' Arrivo stimato alla prossima fermata ('+prossima[0]+') alle '+ora(prossima[1])+'.';
   return testo+' Arrivo stimato alla tua fermata finale ('+finale[0]+') alle '+ora(finale[1])+'.'
 }
+function orariFermata(box,x,rit,partito){
+  const passata=!!(x.arrivoReale||x.partenzaReale);
+  for(const [nomeV,prog,reale,stimato,riparte] of[
+    [TX('Arrivo','Arrival'),msO(x.arrivo_teorico),msO(x.arrivoReale),msO(x.arrivo_stimato),false],
+    [TX('Partenza','Departure'),msO(x.partenza_teorica),msO(x.partenzaReale),msO(x.partenza_stimata),true]]){
+    if(!prog)continue;
+    let val=reale||stimato||(partito&&!passata?prog+(rit||0)*60000:null);
+    if(val&&!reale&&riparte)val=Math.max(val,prog);
+    let testo=nomeV+' '+ora(prog),classe='';
+    if(val){
+      const m=Math.round((val-prog)/60000);
+      if(m)testo+=' → '+ora(val);
+      testo+=' · '+(m>0?durata(m)+TX(' di ritardo',' late'):m<0?durata(-m)+TX(' di anticipo',' early'):TX('in orario','on time'));
+      if(!reale)testo+=' ('+TX('previsto','expected')+')';
+      classe=m>0?'tardi':m<0?'presto':''
+    }else testo+=' · '+(passata?TX('non rilevato','not recorded'):TX('da timetable','timetable'));
+    el('div',testo,box,classe)
+  }
+}
+const daTransitous=(f,live)=>({stazione:f.name||f.stop?.name||'Fermata',
+  arrivo_teorico:msO(f.scheduledArrival),partenza_teorica:msO(f.scheduledDeparture),
+  arrivo_stimato:live?msO(f.arrival):null,partenza_stimata:live?msO(f.departure):null});
 function voce(nomeVoce,prog,reale,fatto){
   if(!prog)return'';
   const m=reale?Math.round((reale-prog)/60000):0;
@@ -1416,43 +1422,31 @@ function voce(nomeVoce,prog,reale,fatto){
 async function storico(box,t,treno){
   box.textContent='Carico lo storico…';
   try{
-    let righe=[],fonteTreno='Fonte: ViaggiaTreno';
+    let c=null;
     if(treno){
       const numero=String(t.tripShortName||t.displayName||t.routeShortName||'').match(/\d+/)?.[0];
       try{
         const corse=numero?await chiedi('/treno',{n:numero}):[];
-        const ha=(c,n)=>(c.fermate||[]).some(f=>pulito(f.stazione)===pulito(n));
-        const c=corse.find(x=>ha(x,t.from.name)&&ha(x,t.to.name));
-        if(c?.fonte)fonteTreno='Stima da BusOne (orari NAP), non ufficiale';
-        if(c)righe=c.fermate.map(f=>{
-          const stima=(reale,prog)=>reale||(prog===f.arrivo_teorico?f.arrivo_stimato:f.partenza_stimata)||(c.oraUltimoRilevamento&&prog?prog+(c.ritardo||0)*60000:null);
-          return[f.stazione,!!(f.arrivoReale||f.partenzaReale),
-            voce('Arrivo',f.arrivo_teorico,stima(f.arrivoReale,f.arrivo_teorico),f.arrivoReale),
-            voce('Partenza',f.partenza_teorica,stima(f.partenzaReale,f.partenza_teorica),f.partenzaReale),
-            f.binarioEffettivoPartenzaDescrizione||f.binarioEffettivoArrivoDescrizione,
-            scartoFermata(f,c.ritardo||0,!!c.oraUltimoRilevamento)]
-        })
+        const ha=(x,n)=>(x.fermate||[]).some(f=>pulito(f.stazione)===pulito(n));
+        c=corse.find(x=>ha(x,t.from.name)&&ha(x,t.to.name))
       }catch(e){}
     }
-    let fonte=fonteTreno;
-    if(!righe.length){
-      const g=(await chiedi('/api/v6/trip',{tripId:t.tripId})).legs[0],ms=x=>x?Date.parse(x):null;
-      fonte='Fonte: Transitous, orari stimati e non rilevati';
-      righe=[g.from,...(g.intermediateStops||[]),g.to].map(f=>[f.name,Date.parse(f.departure||f.arrival)<Date.now(),
-        voce('Arrivo',ms(f.scheduledArrival),g.realTime?ms(f.arrival):null,false),
-        voce('Partenza',ms(f.scheduledDeparture),g.realTime?ms(f.departure):null,false),f.track,
-        g.realTime?scartoFermata({...f,arrivoReale:f.arrival,partenzaReale:f.departure},0):null])
+    let fermate,fonte,rit=0,partito=false;
+    if(c){
+      fermate=c.fermate;rit=c.ritardo||0;partito=!!c.oraUltimoRilevamento;
+      fonte=c.fonte?'Stima da BusOne (orari NAP), non ufficiale':'Fonte: ViaggiaTreno'
+    }else{
+      const g=(await chiedi('/api/v6/trip',{tripId:t.tripId})).legs[0];
+      fermate=[g.from,...(g.intermediateStops||[]),g.to].map(f=>daTransitous(f,g.realTime));
+      fonte=g.realTime?'Fonte: Transitous, orari previsti e non rilevati':'Dati Stimati: orari da timetable'
     }
     box.textContent='';el('small',fonte,box);
-    for(const [stazione,fatto,arrivo,parte,binario,scarto] of righe){
+    for(const f of fermate){
       const v=el('div','',box,'fermataStorico');
-      const testa=el('div','',v,'fermataStoricoTesta');
-      el('strong',(fatto?'✅ ':'⬜ ')+stazione,testa);
-      aggiungiBadge(testa,scarto);
-      if(arrivo.includes('ritardo')||parte.includes('ritardo'))v.classList.add('ritardo');
-      else if(arrivo.includes('anticipo')||parte.includes('anticipo'))v.classList.add('anticipo');
-      else if(fatto&&(arrivo||parte))v.classList.add('inOrario');
-      for(const testo of[arrivo,parte,binario?'Binario '+binario:''])if(testo)el('div',testo,v,testo.includes('ritardo')?'tardi':testo.includes('anticipo')?'presto':'')
+      el('strong',(f.arrivoReale||f.partenzaReale?'✅ ':'⬜ ')+f.stazione,v);
+      orariFermata(v,f,rit,partito);
+      const bin=f.binarioEffettivoPartenzaDescrizione||f.binarioEffettivoArrivoDescrizione;
+      if(bin)el('div','Binario '+bin,v)
     }
   }catch(e){box.textContent='Storico non disponibile: '+e.message}
 }
@@ -1472,10 +1466,7 @@ function mostraTreno({c,qui,teorica},mostra,lista){
     else if(rit<0)mostra('-'+durata(-rit)+' in anticipo','anticipo');
     else mostra(durata(min)+', in orario','verde');
     lista.textContent='';
-    for(const f of c.fermate){
-      const prog=f.programmata,st=f.partenza_stimata||f.arrivo_stimato;
-      el('li',f.stazione+': '+ora(prog)+(st&&ora(st)!==ora(prog)?' → '+ora(st):''),lista)
-    }
+    for(const f of c.fermate){const li=el('li',f.stazione,lista);orariFermata(li,f,c.ritardo,false)}
     el('li','Stima da BusOne (orari NAP), non ufficiale',lista);return
   }
   const rilevato=c.oraUltimoRilevamento,prevista=qui.partenzaReale||teorica+Math.max(0,c.ritardo||0)*60000;
@@ -1490,10 +1481,10 @@ function mostraTreno({c,qui,teorica},mostra,lista){
   else mostra(durata(Math.max(0,min))+', in orario','verde');
   lista.textContent='';
   for(const f of c.fermate){
-    const reale=f.effettiva||f.arrivoReale||f.partenzaReale,prog=f.programmata,stima=reale||prog+(c.ritardo||0)*60000,diff=Math.round((stima-prog)/60000);
+    const li=el('li',(f.arrivoReale||f.partenzaReale?'✅ ':'⬜ ')+f.stazione,lista);
+    orariFermata(li,f,c.ritardo,!!rilevato);
     const binario=f.binarioEffettivoPartenzaDescrizione||f.binarioEffettivoArrivoDescrizione,previsto=f.binarioProgrammatoPartenzaDescrizione||f.binarioProgrammatoArrivoDescrizione;
-    const li=el('li',(reale?'✅ ':'⬜ ')+f.stazione+': '+ora(prog)+(diff?' → '+ora(stima)+' ('+(diff>0?'+'+diff+' min ritardo':-diff+' min anticipo')+')':', puntuale')+(binario?', binario '+binario:previsto?', binario previsto '+previsto:''),lista);
-    aggiungiBadge(li,scartoFermata(f,c.ritardo||0,!!c.oraUltimoRilevamento))
+    if(binario||previsto)el('div',binario?'Binario '+binario:'Binario previsto '+previsto,li)
   }
   if(rilevato)el('li','📝 Ultimo rilevamento alle '+ora(rilevato)+' presso '+c.stazioneUltimoRilevamento,lista)
 }
@@ -1553,8 +1544,12 @@ async function segui(box,t,mia,lista,treno){
   giro=setInterval(aggiorna,60000);aggiorna()
 }
 const veicoli=L.layerGroup().addTo(map);let giroBus;
+let busInCorso=false,busDaRifare=false;
 async function mostraBus(){
   if(!$('busMappa').checked)return;
+  if(map.getZoom()<11){veicoli.clearLayers();$('busStato').textContent='Ingrandisci la mappa per vedere i bus';return}
+  if(busInCorso){busDaRifare=true;return}
+  busInCorso=true;
   try{
     const area=map.getBounds().pad(.2);
     const risposta=await chiedi('/bus',{s:area.getSouth(),o:area.getWest(),n:area.getNorth(),e:area.getEast()});if(!$('busMappa').checked)return;
@@ -1567,6 +1562,7 @@ async function mostraBus(){
     }
     $('busStato').textContent=freschi.length+' in questa zona'+(risposta.fonti.length?', fonte '+risposta.fonti.join(' e '):risposta.errori.length?'. '+risposta.errori.join('; '):', zona non coperta')
   }catch(e){$('busStato').textContent=e.message}
+  finally{busInCorso=false;if(busDaRifare){busDaRifare=false;setTimeout(mostraBus,800)}}
 }
 function apriSchedaBusMappa(b){
   document.querySelector('.previewOverlay')?.remove();
@@ -2078,20 +2074,14 @@ window.apriTracking=(numero='',dove='',corsaId='')=>{
     const eff=f.binarioEffettivoPartenzaDescrizione||f.binarioEffettivoArrivoDescrizione,prev=f.binarioProgrammatoPartenzaDescrizione||f.binarioProgrammatoArrivoDescrizione;
     el('div',TX('Binario ','Platform ')+(eff||prev||'—'),mia,'big');
     el('div',eff?(prev&&prev!==eff?TX('⚠️ Cambiato: era previsto il ','⚠️ Changed: was ')+prev:TX('Confermato','Confirmed')):prev?TX('Previsto, non ancora confermato','Planned, not confirmed yet'):TX('Non ancora comunicato','Not announced yet'),mia);
-    for(const [nomeV,prog,reale] of[[TX('Arrivo','Arrival'),f.arrivo_teorico,f.arrivoReale],[TX('Partenza','Departure'),f.partenza_teorica,f.partenzaReale]]){
-      if(!prog)continue;
-      const stima=reale||(nomeV===TX('Partenza','Departure')?f.partenza_stimata:f.arrivo_stimato)||(partito?prog+(nomeV===TX('Partenza','Departure')?Math.max(0,rit):rit)*60000:null),min=Math.round(((stima||prog)-Date.now())/60000);
-      el('div',nomeV+': '+ora(prog)+(stima&&ora(stima)!==ora(prog)?' → '+ora(stima):'')+(reale?' ✓':min>=0?TX(' · tra ',' · in ')+min+' min':''),mia)
-    }
+    orariFermata(mia,f,rit,partito);
     const lista=el('div','',res);
     for(const x of c.fermate){
-      const r=el('div','',lista,'fermataStorico'),t=x.partenza_teorica||x.arrivo_teorico||x.programmata,vero=x.partenzaReale||x.arrivoReale;
-      const testa=el('div','',r,'fermataStoricoTesta');
-      el('strong',(vero?'✅ ':'⬜ ')+x.stazione,testa);
-      aggiungiBadge(testa,scartoFermata(x,rit,partito));
+      const r=el('div','',lista,'fermataStorico');
+      el('strong',(x.arrivoReale||x.partenzaReale?'✅ ':'⬜ ')+x.stazione,r);
+      orariFermata(r,x,rit,partito);
       const bin=x.binarioEffettivoPartenzaDescrizione||x.binarioEffettivoArrivoDescrizione||x.binarioProgrammatoPartenzaDescrizione||x.binarioProgrammatoArrivoDescrizione;
-      const eff_=vero||x.partenza_stimata||x.arrivo_stimato;
-      el('div',ora(t)+(eff_&&ora(eff_)!==ora(t)?' → '+ora(eff_):'')+(bin?' · '+TX('bin. ','plat. ')+bin:''),r)
+      if(bin)el('div',TX('bin. ','plat. ')+bin,r)
     }
     el('small',TX('Aggiornato alle ','Updated at ')+ora(Date.now())+TX('. Controlla sempre i tabelloni in stazione.','. Always check the station boards.'),res,'previewFonte').style.display='block'
   }
@@ -2188,6 +2178,69 @@ def cerca_treno(numero):
         raise errore
     return corse
 
+
+def png_icon(size=180):
+    """Icona Info.Viaggi: autobus stilizzato su sfondo blu/ambra (solo stdlib)."""
+    import struct, zlib
+
+    NAVY = b"\x10\x21\x3f"
+    AMBER = b"\xff\xb2\x00"
+    WHITE = b"\xff\xff\xff"
+
+    def rr(x, y, x0, y0, x1, y1, r):
+        if not (x0 <= x < x1 and y0 <= y < y1):
+            return False
+        cx = min(max(x, x0 + r), x1 - r - 1)
+        cy = min(max(y, y0 + r), y1 - r - 1)
+        return (x - cx) ** 2 + (y - cy) ** 2 <= r * r
+
+    def circ(x, y, cx, cy, r):
+        return (x - cx) ** 2 + (y - cy) ** 2 <= r * r
+
+    def pixel(x, y):
+        # sfondo arrotondato blu + pannello ambra
+        if circ(x, y, 90, 90, 82) or rr(x, y, 8, 8, 172, 172, 32):
+            pass
+        else:
+            return b"\x00\x00\x00"
+        if rr(x, y, 16, 16, 164, 164, 26):
+            col = AMBER
+        else:
+            col = NAVY
+        # ruote
+        if rr(x, y, 48, 134, 68, 154, 6) or rr(x, y, 112, 134, 132, 154, 6):
+            return NAVY
+        # corpo del bus
+        if rr(x, y, 36, 38, 144, 140, 18):
+            col = WHITE
+        # parabrezza
+        if rr(x, y, 46, 50, 134, 98, 10):
+            col = NAVY
+        # divisorio parabrezza e display destinazione
+        if 89 <= x <= 91 and 52 <= y <= 96:
+            col = WHITE
+        if rr(x, y, 56, 58, 124, 72, 4):
+            col = AMBER
+        # fari e paraurti
+        if circ(x, y, 55, 118, 9) or circ(x, y, 125, 118, 9):
+            col = AMBER
+        if rr(x, y, 44, 128, 136, 137, 4):
+            col = NAVY
+        # badge "i" di Info.Viaggi (in alto a destra)
+        if circ(x, y, 146, 34, 19):
+            col = NAVY
+            if circ(x, y, 146, 27, 3.5) or rr(x, y, 144, 32, 148, 46, 1):
+                col = WHITE
+        return col
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    if size not in (180, 192, 512):
+        raise ValueError("Dimensione icona non supportata")
+    rows = b"".join(b"\0" + b"".join(pixel(x * 180 // size, y * 180 // size) for x in range(size)) for y in range(size))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 def italo(numero):
     """Italo live data, converted to the same shape as ViaggiaTreno."""
@@ -2320,12 +2373,31 @@ def apri_url(url, attesa=20):
         return r.read()
 
 
+DISCO_LOCK = threading.Lock()
+LAVORO_BUS = threading.Semaphore(1)  # un solo lavoro pesante sui bus alla volta
+
+
+def scarica_su_disco(url, durata=21600):
+    """Salva un GTFS su file a pezzi, senza tenerlo in memoria, e restituisce il percorso."""
+    percorso = os.path.join(tempfile.gettempdir(), "gtfs-" + hashlib.sha1(url.encode()).hexdigest() + ".zip")
+    with DISCO_LOCK:
+        if os.path.exists(percorso) and time.time() - os.path.getmtime(percorso) < durata:
+            return percorso
+        richiesta = urllib.request.Request(url, headers={
+            "User-Agent": f"Info.Viaggi/1.0 ({CONTATTO})",
+            "X-BusOne-Client": f"Info.Viaggi; {CONTATTO}", "X-BusOne-Use": "personal"})
+        with urllib.request.urlopen(richiesta, timeout=60) as r, open(percorso + ".tmp", "wb") as f:
+            shutil.copyfileobj(r, f, 65536)
+        os.replace(percorso + ".tmp", percorso)
+    return percorso
+
+
 def nomi_linee(url):
     if not url:
         return {}
     if url not in linee:
         try:
-            with zipfile.ZipFile(io.BytesIO(apri_url(url, 60))).open("routes.txt") as f:
+            with zipfile.ZipFile(scarica_su_disco(url)) as z, z.open("routes.txt") as f:
                 linee[url] = {x["route_id"]: x["route_short_name"]
                               for x in csv.DictReader(io.TextIOWrapper(f, "utf-8-sig"))}
         except (OSError, KeyError, zipfile.BadZipFile):
@@ -2334,6 +2406,13 @@ def nomi_linee(url):
 
 
 def bus_in_zona(sud, ovest, nord, est):
+    if nord - sud > 1.2 or est - ovest > 1.8:
+        return {"mezzi": [], "fonti": [], "errori": ["Ingrandisci la mappa per vedere i bus"]}
+    with LAVORO_BUS:
+        return leggi_bus(sud, ovest, nord, est)
+
+
+def leggi_bus(sud, ovest, nord, est):
     from google.transit import gtfs_realtime_pb2
     mezzi, usate, errori = [], [], []
     for (s, o, n, e), fonti in ZONE:
@@ -2371,127 +2450,6 @@ def bus_in_zona(sud, ovest, nord, est):
 
 
 
-# Dettagli corse ANM: GTFS statico + TripUpdates GTFS-RT BusOne.
-ANM_GTFS = "https://proxy.busone.app/anm/gtfs.zip"
-ANM_TRIP_UPDATES = "https://proxy.busone.app/anm/gtfs-rt/trip-updates.pb"
-ANM_CACHE = {"scadenza": 0, "tabelle": None}
-
-def tabella_gtfs(archivio, nome):
-    try:
-        with archivio.open(nome + ".txt") as f:
-            return list(csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig")))
-    except KeyError:
-        return []
-
-def carica_gtfs_anm():
-    if ANM_CACHE["tabelle"] and time.time() < ANM_CACHE["scadenza"]:
-        return ANM_CACHE["tabelle"]
-    raw = apri_url(ANM_GTFS, 60)
-    with zipfile.ZipFile(io.BytesIO(raw)) as z:
-        t = {nome: tabella_gtfs(z, nome) for nome in ("routes", "trips", "stops", "stop_times", "agency")}
-    ANM_CACHE.update(tabelle=t, scadenza=time.time() + 1800)
-    return t
-
-def dettagli_bus_anm(trip_id, lat=None, lon=None, b=None):
-    if not trip_id:
-        return {"disponibile": False, "motivo": "Il feed GPS non fornisce l'identificativo della corsa."}
-    from google.transit import gtfs_realtime_pb2
-    t = carica_gtfs_anm()
-    viaggio = next((x for x in t["trips"] if x.get("trip_id") == trip_id), None)
-    if not viaggio:
-        return {"disponibile": False, "motivo": "Corsa non trovata nel GTFS ANM aggiornato."}
-    route = next((x for x in t["routes"] if x.get("route_id") == viaggio.get("route_id")), {})
-    agency_id = route.get("agency_id", "")
-    agency = next((x for x in t["agency"] if x.get("agency_id", "") == agency_id), None)
-    if agency is None and t["agency"]:
-        agency = t["agency"][0]
-    stops = {x.get("stop_id"): x for x in t["stops"]}
-    orari = [x for x in t["stop_times"] if x.get("trip_id") == trip_id]
-    orari.sort(key=lambda x: int(x.get("stop_sequence") or 0))
-    if not orari:
-        return {"disponibile": False, "motivo": "Il GTFS non contiene le fermate di questa corsa."}
-
-    rt = {}
-    timestamp_rt = None
-    feed = gtfs_realtime_pb2.FeedMessage()
-    try:
-        feed.ParseFromString(apri_url(ANM_TRIP_UPDATES))
-        timestamp_rt = max((int(e.trip_update.timestamp) for e in feed.entity
-                            if e.HasField("trip_update") and e.trip_update.HasField("timestamp")), default=None)
-        for e in feed.entity:
-            if not e.HasField("trip_update") or e.trip_update.trip.trip_id != trip_id:
-                continue
-            for u in e.trip_update.stop_time_update:
-                chiave = str(u.stop_sequence) if u.HasField("stop_sequence") else u.stop_id
-                dato = {}
-                if u.HasField("arrival"):
-                    if u.arrival.HasField("time"): dato["arrivo"] = int(u.arrival.time)
-                    if u.arrival.HasField("delay"): dato["ritardo"] = int(u.arrival.delay)
-                if u.HasField("departure"):
-                    if u.departure.HasField("time"): dato["partenza"] = int(u.departure.time)
-                    if u.departure.HasField("delay"): dato["ritardo"] = int(u.departure.delay)
-                if u.schedule_relationship == gtfs_realtime_pb2.TripUpdate.StopTimeUpdate.SKIPPED:
-                    dato["saltata"] = True
-                rt[chiave] = dato
-            break
-    except Exception:
-        pass
-
-    from datetime import datetime, timedelta
-    def epoch_gtfs(h):
-        if not h: return None
-        try:
-            hh, mm, ss = map(int, h.split(":"))
-            base = datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
-            return int((base + timedelta(hours=hh, minutes=mm, seconds=ss)).timestamp())
-        except Exception:
-            return None
-
-    fermate = []
-    for x in orari:
-        stop = stops.get(x.get("stop_id"), {})
-        seq = x.get("stop_sequence", "")
-        upd = rt.get(str(seq), {}) or rt.get(x.get("stop_id", ""), {})
-        arr_prog, dep_prog = epoch_gtfs(x.get("arrival_time")), epoch_gtfs(x.get("departure_time"))
-        arr_real, dep_real = upd.get("arrivo"), upd.get("partenza")
-        if arr_real is None and arr_prog is not None and upd.get("ritardo") is not None:
-            arr_real = arr_prog + upd["ritardo"]
-        if dep_real is None and dep_prog is not None and upd.get("ritardo") is not None:
-            dep_real = dep_prog + upd["ritardo"]
-        fermate.append({
-            "id": x.get("stop_id"), "nome": stop.get("stop_name") or x.get("stop_id"),
-            "lat": float(stop["stop_lat"]) if stop.get("stop_lat") else None,
-            "lon": float(stop["stop_lon"]) if stop.get("stop_lon") else None,
-            "sequenza": int(seq or 0), "arrivo_programmato": arr_prog,
-            "partenza_programmata": dep_prog, "arrivo_previsto": arr_real,
-            "partenza_prevista": dep_real, "saltata": upd.get("saltata", False),
-        })
-
-    indice = None
-    if lat is not None and lon is not None:
-        vicine = [((f["lat"]-lat)**2 + (f["lon"]-lon)**2, i)
-                  for i, f in enumerate(fermate) if f["lat"] is not None and f["lon"] is not None]
-        if vicine: indice = min(vicine)[1]
-    ordine = list(range(indice, len(fermate))) + list(range(0, indice)) if indice is not None else list(range(len(fermate)))
-    delay = None
-    for j in ordine:
-        f = fermate[j]
-        prog = f.get("partenza_programmata") or f.get("arrivo_programmato")
-        prev = f.get("partenza_prevista") or f.get("arrivo_previsto")
-        if prog and prev:
-            delay = round((prev-prog)/60)
-            break
-    return {
-        "disponibile": True, "linea": route.get("route_short_name") or route.get("route_long_name") or "?",
-        "nome_linea": route.get("route_long_name") or "",
-        "destinazione": viaggio.get("trip_headsign") or "",
-        "agenzia": (agency or {}).get("agency_name") or "ANM",
-        "fermate": fermate, "indice_gps": indice,
-        "ritardo_minuti": delay, "timestamp_realtime": timestamp_rt,
-        "fonte_realtime": "TripUpdates BusOne, stime derivate da GPS ANM" if rt else "Nessun aggiornamento real-time per questa corsa",
-    }
-
-GTFS_BUS_ZIP_CACHE = {}
 GTFS_BUS_RT_CACHE = {}
 GTFS_BUS_CACHE_LOCK = threading.Lock()
 
@@ -2506,20 +2464,6 @@ def fonti_gtfs_bus(dataset):
         base = f"https://proxy.busone.app/{slug}/"
         return base + "gtfs.zip", base + "gtfs-rt/trip-updates.pb"
     return None, None
-
-
-def gtfs_bus_zip(dataset, url):
-    now = time.monotonic()
-    with GTFS_BUS_CACHE_LOCK:
-        hit = GTFS_BUS_ZIP_CACHE.get(dataset)
-        if hit and now < hit[0]:
-            return hit[1]
-    raw = apri_url(url, 60)
-    with GTFS_BUS_CACHE_LOCK:
-        GTFS_BUS_ZIP_CACHE[dataset] = (time.monotonic() + 1800, raw)
-        while len(GTFS_BUS_ZIP_CACHE) > 4:
-            GTFS_BUS_ZIP_CACHE.pop(next(iter(GTFS_BUS_ZIP_CACHE)))
-    return raw
 
 
 def gtfs_riga(archivio, nome, predicato):
@@ -2590,8 +2534,8 @@ def gtfs_bus_realtime(dataset, url):
 
 
 def dettagli_bus(trip_id, lat=None, lon=None, dataset="", start_date=""):
-    if dataset in ("anm", "busone:anm"):
-        return dettagli_bus_anm(trip_id, lat, lon, {"vehicle_id": ""})
+    if dataset == "anm":
+        dataset = "busone:anm"
     if not trip_id:
         return {"disponibile": False, "motivo": "Il feed GPS non fornisce l’identificativo della corsa."}
     static_url, rt_url = fonti_gtfs_bus(dataset)
@@ -2600,7 +2544,7 @@ def dettagli_bus(trip_id, lat=None, lon=None, dataset="", start_date=""):
     try:
         from datetime import date, datetime, time as dt_time, timedelta
         from zoneinfo import ZoneInfo
-        archivio = zipfile.ZipFile(io.BytesIO(gtfs_bus_zip(dataset, static_url)))
+        archivio = zipfile.ZipFile(scarica_su_disco(static_url))
         viaggio = gtfs_riga(archivio, "trips", lambda r: r.get("trip_id") == trip_id)
         if not viaggio:
             return {"disponibile": False, "motivo": "Corsa GPS non trovata nel GTFS statico della rete."}
@@ -2819,9 +2763,9 @@ def indice_treni(dataset):
     d = TRENI_GTFS[dataset]
     if d["zip"] and time.time() < d["scadenza"]:
         return d
-    raw = apri_url(f"https://proxy.busone.app/{dataset}/gtfs.zip", 60)
+    raw = scarica_su_disco(f"https://proxy.busone.app/{dataset}/gtfs.zip")
     indice = {}
-    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+    with zipfile.ZipFile(raw) as z:
         linee = {r["route_id"]: r for r in righe_gtfs(z, "routes")}
         for r in righe_gtfs(z, "trips"):
             linea = linee.get(r.get("route_id"), {})
@@ -2849,7 +2793,7 @@ def aggiornamenti_treni(dataset):
 
 def orari_corsa(d, trip_id):
     if trip_id not in d["corse"]:
-        with zipfile.ZipFile(io.BytesIO(d["zip"])) as z:
+        with zipfile.ZipFile(d["zip"]) as z:
             righe = [r for r in righe_gtfs(z, "stop_times") if r["trip_id"] == trip_id]
             righe.sort(key=lambda r: int(r["stop_sequence"]))
             ids = {r["stop_id"] for r in righe}
@@ -2981,7 +2925,8 @@ class Gestore(BaseHTTPRequestHandler):
                 lon = float(q["lon"][0]) if q.get("lon") else None
                 dataset = q.get("dataset", [""])[0]
                 start_date = q.get("startDate", [""])[0]
-                payload = dettagli_bus(trip_id, lat, lon, dataset, start_date)
+                with LAVORO_BUS:
+                    payload = dettagli_bus(trip_id, lat, lon, dataset, start_date)
                 return self.rispondi(200, "application/json", json.dumps(payload, ensure_ascii=False).encode())
             except ImportError:
                 return self.rispondi(500, "text/plain", b"Esegui prima: pip install gtfs-realtime-bindings")
