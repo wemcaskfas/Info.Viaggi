@@ -1100,6 +1100,10 @@ function apriSchedaMezzo(parent,t,contesto={}){
       let testo='Dati Stimati',colore='giallo';
       if(g?.cancelled||t.cancelled||contesto.cancellato||vt?.provvedimento===1){testo='Corsa soppressa';colore='rossoScuro'}
       else if(!live){testo='Dati Stimati';colore='giallo'}
+      else if(isTreno&&contesto.daFermata&&Date.parse(arrRealU||'')<=adesso&&Date.parse(partRealU||'')>=adesso-60000&&Date.parse(partRealU||'')<=adesso+15*60000){
+        const rit=Math.round((Date.parse(partRealU)-Date.parse(partProgU||partRealU))/60000);
+        testo='In Partenza'+(rit>0?' · ritardo +'+durata(rit):'');colore=rit>0?'ritardo':'verde'
+      }
       else if(inFermataOra&&!ancoraInArrivo){
         testo='In Partenza ('+ora(tPartMs)+')';
         const infoPart=scartoMin!==null&&Number.isFinite(scartoMin)?formattaScarto(scartoMin):null;
@@ -1173,7 +1177,7 @@ function statoTreno(x,soloArrivi,adesso=Date.now()){
   const m=Math.round((parte-adesso)/60000),fino=(arriva-adesso)/60000;
   let testo,classe='';
   if(parte<adesso-180000)testo=TX('Già passato');
-  else if(!soloArrivi&&parte<=adesso+120000&&(!x.etaArr||x.etaArr<=adesso+60000)){testo=TX('In Partenza');classe='inPartenza'}
+  else if(!soloArrivi&&((x.etaArr&&x.etaArr<=adesso&&x.etaArr<parte&&parte<=adesso+15*60000)||(parte<=adesso+120000&&(!x.etaArr||x.etaArr<=adesso+60000)))){testo=TX('In Partenza');classe='inPartenza'}
   else if(fino>=-1&&fino<=FINESTRA_ARRIVO){testo=TX('In Arrivo');classe='inArrivo'}
   else if(rit>=1){testo=TX('In ritardo','Late')+' +'+durata(rit);classe='inRitardo'}
   else testo=m<1?'ora':m<=90?TX('tra ','in ')+durata(m):ora(parte);
