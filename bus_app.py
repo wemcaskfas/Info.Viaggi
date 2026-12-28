@@ -5,6 +5,7 @@ import json
 import re
 from datetime import datetime
 import os
+from concurrent.futures import ThreadPoolExecutor, wait
 import hashlib
 import shutil
 import tempfile
@@ -44,7 +45,7 @@ self.addEventListener("activate", event => {
 });
 self.addEventListener("fetch", event => {
   const request = event.request, url = new URL(request.url);
-  if (request.method !== "GET" || url.origin !== self.location.origin || url.pathname.startsWith("/api/") || ["/bus", "/bus-info", "/treno", "/reverse", "/italo-board", "/stato-vt"].includes(url.pathname)) return;
+  if (request.method !== "GET" || url.origin !== self.location.origin || url.pathname.startsWith("/api/") || ["/bus", "/bus-info", "/treno", "/treni", "/reverse", "/italo-board", "/stato-vt"].includes(url.pathname)) return;
   if (request.mode === "navigate") {
     event.respondWith(fetch(request).then(response => {
       if (response.ok) caches.open(CACHE).then(cache => cache.put("/", response.clone()));
@@ -516,10 +517,29 @@ async function scaricaTesto(url){
     }
   }finally{const prossimo=codaRichieste.shift();if(prossimo)prossimo();else richiesteAttive--}
 }
+// le richieste dei treni fatte nello stesso momento partono insieme
+let lottoTreni=new Map(),lottoInAttesa=false;
+function inLotto(numero){
+  return new Promise((ok,no)=>{
+    if(!lottoTreni.has(numero))lottoTreni.set(numero,[]);
+    lottoTreni.get(numero).push({ok,no});
+    if(!lottoInAttesa){lottoInAttesa=true;setTimeout(spedisciLotto,40)}
+  })
+}
+async function spedisciLotto(){
+  const lotto=lottoTreni,numeri=[...lotto.keys()];lottoTreni=new Map();lottoInAttesa=false;
+  for(let i=0;i<numeri.length;i+=30){
+    const gruppo=numeri.slice(i,i+30);
+    try{
+      const r=JSON.parse(await scaricaTesto('/treni?n='+gruppo.join(',')));
+      for(const n of gruppo)for(const x of lotto.get(n))r[n]?x.ok(JSON.stringify(r[n])):x.no(new Error('dati del treno non disponibili'))
+    }catch(e){for(const n of gruppo)for(const x of lotto.get(n))x.no(e)}
+  }
+}
 async function chiedi(percorso,dati){
   const url=percorso+'?'+new URLSearchParams(dati),vita=VITA[percorso]||0,c=CACHE_RICHIESTE.get(url);
   if(c&&Date.now()<c.fino)return JSON.parse(await c.testo);
-  const testo=scaricaTesto(url);
+  const testo=percorso==='/treno'?inLotto(String(dati.n)):scaricaTesto(url);
   if(vita){
     if(CACHE_RICHIESTE.size>150)CACHE_RICHIESTE.clear();
     CACHE_RICHIESTE.set(url,{fino:Date.now()+vita,testo});testo.catch(()=>CACHE_RICHIESTE.delete(url))
@@ -1205,9 +1225,17 @@ async function orariRealiFermata(c,stazione,x){
   }
   return null
 }
+function scriviSeCambia(e,testo){if(e.dataset.testo!==testo){e.dataset.testo=testo;e.textContent=testo}e.hidden=!testo}
+function disegnaRiga(em,testo,classe,sotto,stima=false){
+  const firma=JSON.stringify([testo,classe,sotto,stima]);
+  if(em.dataset.firma===firma)return;
+  em.dataset.firma=firma;em.textContent=testo;em.className=classe;
+  el('small',sotto,em);if(stima)aggiungiInfoDatiStimati(em)
+}
 function apri(s){
   fermata=s;salvaRicerca({id:'f:'+s.id,tipo:'fermata',nome:nome(s),stop:{id:s.id,name:s.name,lat:s.lat,lon:s.lon,areas:s.areas||[]}});
   const mia=nuovaVista();map.flyTo([s.lat,s.lon],16);
+  let tabellone=null;
   L.marker([s.lat,s.lon]).addTo(segni).bindPopup(document.createTextNode(s.name));
   const aggiorna=async()=>{
     try{
@@ -1274,71 +1302,72 @@ function apri(s){
           mostraNotifica(notaFiltro);
         }
       }
-      out.textContent='';const testa=el('div','',out,'testa');el('h2',nome(s),testa);el('span',km(s),testa);
-      if(modo==='primi'){
-        el('p','Primi 10 mezzi utili dopo le '+ora(sogliaPrimi),out,'reale');
-      }else if(modo==='ultimi'){
-        const giornoStr=inizioGiorno.toLocaleDateString(LOCALE,{weekday:'long',day:'numeric',month:'long'});
-        el('p','Ultimi 10 mezzi di '+giornoStr,out,'reale');
+      if(!tabellone?.lista.isConnected){
+        out.textContent='';
+        const testa=el('div','',out,'testa');el('h2',nome(s),testa);
+        tabellone={distanza:el('span','',testa),nota:el('p','',out,'reale'),vuoto:el('p','',out),lista:el('div','',out),biglietti:el('div','',out),righe:new Map()}
       }
-      if(!corse.length)el('p',$('soloLive').checked?'Nessun mezzo confermato in diretta. Togli la spunta per vedere gli orari.':'Nessun passaggio trovato.');
-      const righeTreni=[],attese=[];
+      const {distanza,nota,vuoto,lista,biglietti,righe}=tabellone;
+      scriviSeCambia(distanza,km(s));
+      scriviSeCambia(nota,modo==='primi'?'Primi 10 mezzi utili dopo le '+ora(sogliaPrimi)
+        :modo==='ultimi'?'Ultimi 10 mezzi di '+inizioGiorno.toLocaleDateString(LOCALE,{weekday:'long',day:'numeric',month:'long'}):'');
+      scriviSeCambia(vuoto,corse.length?'':$('soloLive').checked?'Nessun mezzo confermato in diretta. Togli la spunta per vedere gli orari.':'Nessun passaggio trovato.');
+      const visibili=new Set(),attese=[];
       for(const c of corse){
         if(c.agencyName)aziende.set(c.agencyName,c.agencyUrl);
         const [icona,tipo,classe]=mezzo(c.mode);
-        const arrStr=c.place?.arrival||c.place?.scheduledArrival;
-        const tArr=Date.parse(arrStr||'');
-        const tPart=partenzaEff(c);
-        const adesso=Date.now();
-        // il conto alla rovescia si basa sempre sulla partenza effettiva (mai prima della programmata)
-        const min=Math.max(0,Math.round((tPart-adesso)/60000));
-        // già arrivato e ancora fermo alla fermata: "In Partenza" finché non è trascorso il margine di sosta
-        const inPartenza=!arrivo&&Number.isFinite(tPart)&&tPart<=adesso+120000&&tPart>=adesso-180000&&(!Number.isFinite(tArr)||tArr<=adesso+60000);
-        const passato=Number.isFinite(tPart)&&tPart<adesso-180000;
-        const ritardoItalo=Number(c.italoDelayMin)||0,etaArrivoItalo=Date.parse(arrivo?c.place?.arrival||'':c.italoArrivoPrevisto||''),ritardoArrivoItalo=arrivo?ritardoItalo:(Number(c.italoArrivoRitardo)||0);
-        const inArrivoItalo=!!c.italoBoard&&ritardoArrivoItalo>0&&Number.isFinite(etaArrivoItalo)&&etaArrivoItalo>adesso+60000&&etaArrivoItalo<=adesso+60*60000;
-        const r=el('div','',out,'riga '+classe+' cliccabile');r.tabIndex=0;r.setAttribute('role','button');r.title='Apri la scheda completa del mezzo';
-        el('span',icona,r,'icona');
-        const testo=el('div','',r,'testo');el('strong',tipo+', linea '+(c.displayName||c.routeShortName||'non indicata'),testo);
-        el('small','per '+(c.headsign||'destinazione non indicata'),testo);
-        const ritardoItaloTesto=ritardoItalo>0?'In ritardo +'+durata(ritardoItalo):'';
-        const etichettaTempo=c.cancelled||c.place?.cancelled?'Soppresso':inArrivoItalo?'In Arrivo':c.italoBoard&&ritardoItalo>0?ritardoItaloTesto:inPartenza?'In Partenza':passato?'Già passato':min<1?'ora':min<=90?'tra '+durata(min):ora(tPart);
-        const em=el('em',etichettaTempo,r,inArrivoItalo?'inArrivo':inPartenza?'inPartenza':'');
-        const via=Date.parse(c.tripFrom?.departure||c.tripFrom?.scheduledDeparture);
+        const tArr=Date.parse(c.place?.arrival||c.place?.scheduledArrival||'');
+        const tPart=partenzaEff(c),adesso=Date.now();
         const oraMostrata=Number.isFinite(tPart)?tPart:tArr;
-        const soloStima=!c.realTime&&!c.italoBoard;
-        if(soloStima)em.classList.add('datiStimati');
-        el('small',soloStima?TX('Dati Stimati, orario ','Estimated data, schedule ')+ora(oraMostrata):via>Date.now()?'NON PARTITO':c.realTime?'in diretta, '+ora(oraMostrata):'orario '+ora(oraMostrata),em);
-        if(soloStima)aggiungiInfoDatiStimati(em);
-        if(classe==='treno'&&!(c.cancelled||c.place?.cancelled)){
+        let chiave=(c.tripId||c.displayName||c.routeShortName)+'|'+(c.place?.scheduledDeparture||c.place?.scheduledArrival||c.scheduledStartTime||'')+'|'+(c.headsign||'');
+        while(visibili.has(chiave))chiave+='+';
+        visibili.add(chiave);
+        let riga=righe.get(chiave);
+        if(!riga){
+          const r=el('div','',lista,'riga '+classe+' cliccabile');r.tabIndex=0;r.setAttribute('role','button');r.title='Apri la scheda completa del mezzo';
+          el('span',icona,r,'icona');
+          const testo=el('div','',r,'testo');el('strong',tipo+', linea '+(c.displayName||c.routeShortName||'non indicata'),testo);
+          el('small','per '+(c.headsign||'destinazione non indicata'),testo);
+          riga={r,em:el('em','',r),live:null};righe.set(chiave,riga)
+        }
+        const {r,em}=riga;
+        const apriDettaglio=()=>apriSchedaMezzo(r,c,{fermata:s.name,stopId:s.id,daFermata:true,orario:oraMostrata,destinazione:c.headsign,linea:c.displayName||c.routeShortName,mode:c.mode,cancellato:c.cancelled||c.place.cancelled});
+        r.onclick=apriDettaglio;r.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();apriDettaglio()}};
+        if(c.cancelled||c.place?.cancelled){r.dataset.quando=oraMostrata;disegnaRiga(em,'Soppresso','','orario '+ora(oraMostrata))}
+        else if(classe!=='treno'){
+          const min=Math.round((tPart-adesso)/60000),via=Date.parse(c.tripFrom?.departure||c.tripFrom?.scheduledDeparture);
+          const inPartenza=!arrivo&&tPart<=adesso+120000&&tPart>=adesso-180000&&(!Number.isFinite(tArr)||tArr<=adesso+60000);
+          const testo=inPartenza?'In Partenza':tPart<adesso-180000?'Già passato':min<1?'ora':min<=90?'tra '+durata(min):ora(tPart);
+          r.dataset.quando=oraMostrata;
+          disegnaRiga(em,testo,inPartenza?'inPartenza':c.realTime?'':'datiStimati',
+            !c.realTime?TX('Dati Stimati, orario ','Estimated data, schedule ')+ora(oraMostrata):via>adesso?'NON PARTITO':'in diretta, '+ora(oraMostrata),!c.realTime)
+        }else{
           const ms=v=>Date.parse(v||'')||null;
-          let x={progArr:ms(c.place?.scheduledArrival),progPart:ms(c.place?.scheduledDeparture),etaArr:ms(c.place?.arrival||c.place?.scheduledArrival),etaPart:ms(c.place?.departure||c.place?.scheduledDeparture)};
+          const x={progArr:ms(c.place?.scheduledArrival),progPart:ms(c.place?.scheduledDeparture),etaArr:ms(c.place?.arrival||c.place?.scheduledArrival),etaPart:ms(c.place?.departure||c.place?.scheduledDeparture)};
           if(c.italoBoard&&!arrivo){
             const prevista=ms(c.italoArrivoPrevisto);
             x.etaArr=prevista;x.progArr=prevista?prevista-(Number(c.italoArrivoRitardo)||0)*60000:null
           }
-          const disegnaStato=(dati,live)=>{
+          const mostraStato=(dati,live)=>{
             const st=statoTreno(dati,arrivo);
             r.dataset.quando=st.quando||'';
-            em.textContent=st.testo;em.className=st.classe||(live?'':'datiStimati');
-            el('small',live?'in diretta, '+st.oraTesto:TX('Dati Stimati, orario ','Estimated data, schedule ')+st.oraTesto,em);
-            if(!live)aggiungiInfoDatiStimati(em)
+            disegnaRiga(em,st.testo,st.classe||(live?'':'datiStimati'),live?'in diretta, '+st.oraTesto:TX('Dati Stimati, orario ','Estimated data, schedule ')+st.oraTesto,!live)
           };
-          disegnaStato(x,c.realTime);
-          righeTreni.push(r);
+          // finché arrivano i dati nuovi restano quelli in diretta già ricevuti
+          if(riga.live)mostraStato(riga.live,true);else mostraStato(x,c.realTime);
           const t=x.progArr||x.progPart;
           if(!c.italoBoard&&t>adesso-6*3600000&&t<adesso+90*60000)
-            attese.push(orariRealiFermata(c,s,x).then(v=>{if(v&&em.isConnected)disegnaStato(v,true)}).catch(()=>{}));
-        }else r.dataset.quando=oraMostrata;
-        const apriDettaglio=()=>apriSchedaMezzo(r,c,{fermata:s.name,stopId:s.id,daFermata:true,orario:oraMostrata,destinazione:c.headsign,linea:c.displayName||c.routeShortName,mode:c.mode,cancellato:c.cancelled||c.place.cancelled});
-        r.onclick=apriDettaglio;r.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();apriDettaglio()}}
+            attese.push(orariRealiFermata(c,s,x).then(v=>{riga.live=v;if(em.isConnected)mostraStato(v||x,v?true:c.realTime)}).catch(()=>{}));
+        }
       }
-      const fineRighe=el('span','',out);
-      const riordina=()=>{if(mia!==vista||!fineRighe.isConnected)return;
-        [...out.querySelectorAll(':scope>.riga')].sort((a,b)=>a.dataset.quando-b.dataset.quando).forEach(r=>out.insertBefore(r,fineRighe))};
+      for(const [chiave,riga] of righe)if(!visibili.has(chiave)){riga.r.remove();righe.delete(chiave)}
+      // sposta solo le righe fuori posto: chi è in ritardo scende
+      const riordina=()=>{if(mia!==vista||!lista.isConnected)return;
+        [...lista.children].sort((a,b)=>a.dataset.quando-b.dataset.quando).forEach((r,i)=>{if(lista.children[i]!==r)lista.insertBefore(r,lista.children[i])})};
       riordina();Promise.all(attese).then(riordina);
-      for(const [az,url] of aziende)biglietto(out,az,url)
-    }catch(e){if(mia===vista)errore(e)}
+      const firma=[...aziende].join('|');
+      if(biglietti.dataset.firma!==firma){biglietti.dataset.firma=firma;biglietti.textContent='';for(const [az,url] of aziende)biglietto(biglietti,az,url)}
+    }catch(e){if(mia===vista&&!tabellone?.lista.isConnected)errore(e)}
   };
   el('p','Carico la fermata…');aggiorna();if($('tipo').value==='ora')timer=setInterval(aggiorna,60000)
 }
@@ -2896,6 +2925,15 @@ def converti_corsa(orari, update):
             "ritardo": round((stima - teorico) / 60000) if stima and teorico else 0}
 
 
+POOL_TRENI = ThreadPoolExecutor(max_workers=4)
+
+
+def treni_insieme(numeri):
+    lavori = {n: POOL_TRENI.submit(cerca_treno, n) for n in numeri}
+    wait(lavori.values(), timeout=12)
+    return {n: f.result() if f.done() and not f.exception() else None for n, f in lavori.items()}
+
+
 class Gestore(BaseHTTPRequestHandler):
     def rispondi(self, codice, tipo, corpo, headers=None):
         self.send_response(codice)
@@ -2977,6 +3015,10 @@ class Gestore(BaseHTTPRequestHandler):
             except Exception as e:
                 feed = repr(e)
             return self.rispondi(200, "text/plain", f"ViaggiaTreno: {esito}\nBusOne: {feed}".encode())
+        if percorso == "/treni":
+            richiesti = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("n", [""])[0]
+            numeri = [n for n in dict.fromkeys(richiesti.split(",")) if n.isdigit() and len(n) <= 6][:30]
+            return self.rispondi(200, "application/json", json.dumps(treni_insieme(numeri)).encode())
         if percorso == "/treno":
             numero = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("n", [""])[0]
             if not numero.isdigit():
